@@ -195,12 +195,29 @@ sealed class CompiledKernelGenerator : DisposeBase
             $"new Guid(\"{_kernelGuid}\");");
         WriteLine();
 
-        // 2b. Runtime kernel cache — set once during accelerator init,
-        // accessed at zero cost per launch
-        WriteLine("private static Kernel? _runtimeKernel;");
+        // 2b. Runtime kernel cache — per accelerator. A kernel loaded on
+        // one accelerator owns backend state (pipeline, module) that must
+        // never be launched through another accelerator's stream.
+        WriteLine("private static readonly " +
+            "ConditionalWeakTable<Accelerator, Kernel> _runtimeKernels = " +
+            "new();");
+        WriteLine("private static CompiledKernel? _compiledKernel;");
         WriteLine(
             "protected override void OnKernelLoaded(Kernel kernel) " +
-            "=> _runtimeKernel = kernel;");
+            "{ _compiledKernel ??= this; " +
+            "_runtimeKernels.AddOrUpdate(kernel.Accelerator!, kernel); }");
+        WriteLine(
+            "private static Kernel GetRuntimeKernel(Accelerator " +
+            "accelerator)");
+        WriteLine("{");
+        WriteLine(
+            "    var kernel = _runtimeKernels.GetValue(accelerator, " +
+            "static acc => acc.LoadCompiledKernel(_compiledKernel!));");
+        WriteLine(
+            "    if (kernel.IsDisposed) throw new ObjectDisposedException(" +
+            "nameof(Kernel), \"Kernel was disposed with its accelerator.\");");
+        WriteLine("    return kernel;");
+        WriteLine("}");
         WriteLine();
 
         // 3. Emit fallback warning if binary was requested but not available

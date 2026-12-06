@@ -20,7 +20,8 @@ sealed class MetalLauncherEmitter : PerArgumentLauncherEmitter
 
     protected override void EmitPreamble(LauncherEmissionContext ctx)
     {
-        ctx.WriteLine("var metalKernel = (MetalKernel)_runtimeKernel!;");
+        ctx.WriteLine("var metalKernel = (MetalKernel)GetRuntimeKernel(" +
+            "stream.Accelerator!);");
         ctx.WriteLine("var metalStream = (MetalStream)stream;");
         ctx.WriteLine(
             "var launchConfig = stream.PrepareKernelLaunch(" +
@@ -90,37 +91,60 @@ sealed class MetalLauncherEmitter : PerArgumentLauncherEmitter
         int nextArgIndex)
     {
         ctx.WriteLine("");
+        // 1-D kernels get an extra _ilgpu_extent argument so the kernel can
+        // bounds-guard the padded tail threadgroup (see below).
+        var sharedMemIndex = nextArgIndex;
+        if (ctx.IndexDimensions == 1)
+        {
+            ctx.WriteLine(
+                $"MetalAPI.SetBytes(encoder, (int)userExtent, " +
+                $"sizeof(int), {nextArgIndex});");
+            ctx.WriteLine("");
+            sharedMemIndex = nextArgIndex + 1;
+        }
         ctx.WriteLine("if (launchConfig.UsesSharedMemory)");
         ctx.OpenScope();
         ctx.WriteLine(
             "MetalAPI.SetThreadgroupMemoryLength(encoder, " +
-            $"(ulong)launchConfig.SharedMemoryBytes, {nextArgIndex});");
+            $"(ulong)launchConfig.SharedMemoryBytes, {sharedMemIndex});");
         ctx.CloseScope();
         ctx.WriteLine("");
-        // Use DispatchThreads to dispatch exactly the user's extent,
-        // avoiding extra threads that would cause incorrect results
-        // (e.g., atomics adding too many times).
-        ctx.WriteLine("MetalAPI.DispatchThreads(encoder,");
-        ctx.IncrementIndent();
-        if (ctx.IndexDimensions >= 3)
+        if (ctx.IndexDimensions == 1)
         {
+            // dispatchThreads:threadsPerThreadgroup: silently drops a
+            // non-uniform tail threadgroup (the pipeline defaults to the
+            // concurrent dispatch type), leaving tail elements unwritten.
+            // Dispatch ceil groups instead; the kernel's _ilgpu_extent
+            // guard early-outs the padded tail threads.
+            ctx.WriteLine("MetalAPI.DispatchThreadgroups(encoder,");
+            ctx.IncrementIndent();
             ctx.WriteLine(
-                "new Index3D(_dimX, _dimY, _dimZ), " +
+                "new Index3D(((int)userExtent + launchConfig.GroupSize - 1) / " +
+                "launchConfig.GroupSize, 1, 1), " +
                 "new Index3D(launchConfig.GroupSize, 1, 1));");
-        }
-        else if (ctx.IndexDimensions == 2)
-        {
-            ctx.WriteLine(
-                "new Index3D(_dimX, _dimY, 1), " +
-                "new Index3D(launchConfig.GroupSize, 1, 1));");
+            ctx.DecrementIndent();
         }
         else
         {
-            ctx.WriteLine(
-                "new Index3D((int)userExtent, 1, 1), " +
-                "new Index3D(launchConfig.GroupSize, 1, 1));");
+            // Use DispatchThreads to dispatch exactly the user's extent,
+            // avoiding extra threads that would cause incorrect results
+            // (e.g., atomics adding too many times).
+            ctx.WriteLine("MetalAPI.DispatchThreads(encoder,");
+            ctx.IncrementIndent();
+            if (ctx.IndexDimensions >= 3)
+            {
+                ctx.WriteLine(
+                    "new Index3D(_dimX, _dimY, _dimZ), " +
+                    "new Index3D(launchConfig.GroupSize, 1, 1));");
+            }
+            else
+            {
+                ctx.WriteLine(
+                    "new Index3D(_dimX, _dimY, 1), " +
+                    "new Index3D(launchConfig.GroupSize, 1, 1));");
+            }
+            ctx.DecrementIndent();
         }
-        ctx.DecrementIndent();
         ctx.WriteLine("");
         ctx.WriteLine("MetalAPI.EndEncoding(encoder);");
         ctx.WriteLine("metalStream.CommitCommandBuffer(commandBuffer);");

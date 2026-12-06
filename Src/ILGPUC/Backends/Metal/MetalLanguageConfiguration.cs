@@ -170,11 +170,28 @@ sealed class MetalLanguageConfiguration : LanguageConfiguration
             return lines.ToString().TrimEnd();
         }
 
-        // 1D: compute a linear index
+        // 1D: compute a linear index, then bounds-guard against the logical
+        // launch extent — the launcher dispatches ceil(extent/groupSize)
+        // threadgroups, so the padded tail threads must exit immediately.
         return $"  {typeName} {paramName} = " +
             $"({typeName})(threadgroup_position_in_grid.x * " +
-            $"threads_per_threadgroup.x + thread_position_in_threadgroup.x);";
+            $"threads_per_threadgroup.x + thread_position_in_threadgroup.x);\n" +
+            $"  if ({paramName} >= _ilgpu_extent) return;";
     }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Emits an <c>_ilgpu_extent</c> buffer parameter for 1-D kernels only.
+    /// <c>dispatchThreads:threadsPerThreadgroup:</c> drops a non-uniform tail
+    /// threadgroup on this platform, so 1-D kernels are launched with a
+    /// ceil-groups <c>dispatchThreadgroups:</c> call plus an early-exit guard.
+    /// Multi-dim and grouped kernels keep the original dispatch path.
+    /// </remarks>
+    public override string? EmitKernelExtentParam(
+        int bufferIndex, TypeValue indexType) =>
+        indexType is PrimitiveType
+            ? $"constant int& _ilgpu_extent [[buffer({bufferIndex})]]"
+            : null;
 
     /// <summary>
     /// Matches the flat field layout of <c>ILGPU.KernelIndex</c> —

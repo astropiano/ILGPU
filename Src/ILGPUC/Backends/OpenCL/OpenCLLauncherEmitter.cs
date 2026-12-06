@@ -20,7 +20,8 @@ sealed class OpenCLLauncherEmitter : PerArgumentLauncherEmitter
 
     protected override void EmitPreamble(LauncherEmissionContext ctx)
     {
-        ctx.WriteLine("var clKernel = (CLKernel)_runtimeKernel!;");
+        ctx.WriteLine("var clKernel = (CLKernel)GetRuntimeKernel(" +
+            "stream.Accelerator!);");
         ctx.WriteLine("var clStream = (CLStream)stream;");
         ctx.WriteLine(
             "var launchConfig = stream.PrepareKernelLaunch(" +

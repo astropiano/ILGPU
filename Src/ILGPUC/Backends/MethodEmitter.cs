@@ -133,6 +133,21 @@ sealed class MethodEmitter(
             EmitParameter(param, isEntryPoint, ref bufferIndex);
         }
 
+        // Append an optional launch-extent parameter (Metal bounds guard for
+        // the padded tail threadgroup of ceil-groups dispatches).
+        if (isEntryPoint && method.Parameters.Count > 0)
+        {
+            var extentDecl = context.LanguageConfig.EmitKernelExtentParam(
+                bufferIndex, method.Parameters[0].Type);
+            if (extentDecl is not null)
+            {
+                if (!first) context.Write(", ");
+                first = false;
+                context.Write(extentDecl);
+                bufferIndex++;
+            }
+        }
+
         // Append language-specific built-in parameters (Metal thread position, etc.)
         if (isEntryPoint)
         {

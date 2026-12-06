@@ -248,6 +248,23 @@ abstract class LanguageConfiguration
     /// with attribute qualifiers rather than accessed as pre-declared globals.
     /// </summary>
     public virtual IEnumerable<string> GetKernelBuiltInParameters() => [];
+
+    /// <summary>
+    /// Returns an extra kernel parameter declaration that carries the logical
+    /// launch extent, emitted after all regular parameters (and before
+    /// <see cref="GetKernelBuiltInParameters"/>). Used by Metal, where
+    /// <c>dispatchThreads:</c> silently drops a non-uniform tail threadgroup:
+    /// kernels instead receive a ceil-groups dispatch and must bounds-guard
+    /// the padded tail threads against this extent. The launcher emits a
+    /// matching argument at <paramref name="bufferIndex"/> whenever this
+    /// returns non-null.
+    /// </summary>
+    /// <param name="bufferIndex">The next free kernel argument/buffer slot.</param>
+    /// <param name="indexType">The IR type of the kernel's index parameter.</param>
+    /// <returns>The parameter declaration, or null when no guard is needed.</returns>
+    public virtual string? EmitKernelExtentParam(
+        int bufferIndex, TypeValue indexType) =>
+        null;
 }
 
 /// <summary>

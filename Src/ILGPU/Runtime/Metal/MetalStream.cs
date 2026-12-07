@@ -36,6 +36,18 @@ public sealed class MetalStream : AcceleratorStream
     private IntPtr _lastCommandBuffer;
 
     /// <summary>
+    /// The open command buffer accumulating kernel launches while a batch
+    /// scope is active. Created on first launch, committed when the outermost
+    /// batch ends or a synchronization point flushes it.
+    /// </summary>
+    private IntPtr _pendingCommandBuffer;
+
+    /// <summary>
+    /// Nesting depth of active <see cref="BeginBatch"/> scopes.
+    /// </summary>
+    private int _batchDepth;
+
+    /// <summary>
     /// Lock for synchronization operations.
     /// </summary>
     private readonly object _syncLock = new();
@@ -83,11 +95,41 @@ public sealed class MetalStream : AcceleratorStream
     internal IntPtr CommandQueue { get; private set; }
 
     /// <summary>
-    /// Creates a new command buffer from this stream's command queue.
+    /// Defers command-buffer commits until the returned scope is disposed:
+    /// every <see cref="CreateCommandBuffer"/> inside the scope returns one
+    /// shared buffer that accumulates kernel launches, cutting per-launch
+    /// queue submission overhead. Nested scopes are counted; the outermost
+    /// dispose commits asynchronously. Synchronization points still flush
+    /// and wait, so buffered reads stay correct.
     /// </summary>
-    /// <returns>Handle to the new command buffer.</returns>
-    public IntPtr CreateCommandBuffer() =>
-        MetalAPI.NewCommandBuffer(CommandQueue);
+    /// <returns>A scope ending the batch on dispose.</returns>
+    public IDisposable BeginBatch()
+    {
+        lock (_syncLock)
+            _batchDepth++;
+        return new BatchScope(this);
+    }
+
+    /// <summary>
+    /// Creates a new command buffer from this stream's command queue, or the
+    /// shared pending buffer while a <see cref="BeginBatch"/> scope is active.
+    /// </summary>
+    /// <returns>Handle to the command buffer to encode into.</returns>
+    public IntPtr CreateCommandBuffer()
+    {
+        lock (_syncLock)
+        {
+            if (_batchDepth == 0)
+                return MetalAPI.NewCommandBuffer(CommandQueue);
+
+            if (_pendingCommandBuffer == IntPtr.Zero)
+            {
+                _pendingCommandBuffer = MetalAPI.NewCommandBuffer(CommandQueue);
+                MetalAPI.Retain(_pendingCommandBuffer);
+            }
+            return _pendingCommandBuffer;
+        }
+    }
 
     /// <summary>
     /// Commits a command buffer for execution and tracks it for synchronization.
@@ -97,6 +139,11 @@ public sealed class MetalStream : AcceleratorStream
     {
         lock (_syncLock)
         {
+            // Inside a batch the shared buffer stays open — the outermost
+            // EndBatch or the next sync point commits it.
+            if (_batchDepth > 0 && commandBuffer == _pendingCommandBuffer)
+                return;
+
             // Release the previous tracked command buffer.
             if (_lastCommandBuffer != IntPtr.Zero)
                 MetalAPI.Release(_lastCommandBuffer);
@@ -115,11 +162,17 @@ public sealed class MetalStream : AcceleratorStream
     /// <param name="commandBuffer">The command buffer to commit and wait on.</param>
     internal void CommitAndWait(IntPtr commandBuffer)
     {
-        MetalAPI.Commit(commandBuffer);
-        MetalAPI.WaitUntilCompleted(commandBuffer);
-
         lock (_syncLock)
         {
+            if (_batchDepth > 0 && commandBuffer == _pendingCommandBuffer)
+            {
+                FlushPending_Locked(waitForCompletion: true);
+                return;
+            }
+
+            MetalAPI.Commit(commandBuffer);
+            MetalAPI.WaitUntilCompleted(commandBuffer);
+
             // The last tracked buffer is no longer needed since we just
             // synchronized past it.
             if (_lastCommandBuffer != IntPtr.Zero)
@@ -135,6 +188,7 @@ public sealed class MetalStream : AcceleratorStream
     {
         lock (_syncLock)
         {
+            FlushPending_Locked(waitForCompletion: true);
             if (_lastCommandBuffer != IntPtr.Zero)
             {
                 MetalAPI.WaitUntilCompleted(_lastCommandBuffer);
@@ -142,6 +196,50 @@ public sealed class MetalStream : AcceleratorStream
                 _lastCommandBuffer = IntPtr.Zero;
             }
         }
+    }
+
+    /// <summary>
+    /// Commits the pending batch buffer (if any). Optionally waits for it —
+    /// EndBatch only schedules the work; sync points wait.
+    /// </summary>
+    private void FlushPending_Locked(bool waitForCompletion)
+    {
+        if (_pendingCommandBuffer == IntPtr.Zero)
+            return;
+
+        MetalAPI.Commit(_pendingCommandBuffer);
+        if (waitForCompletion)
+        {
+            MetalAPI.WaitUntilCompleted(_pendingCommandBuffer);
+            MetalAPI.Release(_pendingCommandBuffer);
+        }
+        else
+        {
+            // Keep tracking the in-flight buffer so a later Synchronize
+            // still waits for the batch that was just scheduled.
+            if (_lastCommandBuffer != IntPtr.Zero)
+                MetalAPI.Release(_lastCommandBuffer);
+            _lastCommandBuffer = _pendingCommandBuffer;
+        }
+        _pendingCommandBuffer = IntPtr.Zero;
+    }
+
+    /// <summary>
+    /// Ends a <see cref="BeginBatch"/> scope; the outermost one schedules the
+    /// accumulated work without blocking.
+    /// </summary>
+    private void EndBatch()
+    {
+        lock (_syncLock)
+        {
+            if (--_batchDepth == 0)
+                FlushPending_Locked(waitForCompletion: false);
+        }
+    }
+
+    private sealed class BatchScope(MetalStream stream) : IDisposable
+    {
+        public void Dispose() => stream.EndBatch();
     }
 
     /// <inheritdoc/>

@@ -10,6 +10,8 @@
 // ---------------------------------------------------------------------------------------
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace ILGPU.Runtime.Metal;
 
@@ -74,6 +76,52 @@ public sealed class MetalAccelerator : Accelerator
         long length,
         int elementSize) =>
         new MetalMemoryBuffer(this, length, elementSize);
+
+    /// <summary>
+    /// Wraps existing page-aligned CPU memory as a 1D buffer via
+    /// <c>newBufferWithBytesNoCopy:</c> — shared CPU/GPU pages on unified
+    /// memory, so no data crosses a copy and no MTL-managed pages fault.
+    /// </summary>
+    /// <typeparam name="T">The element type.</typeparam>
+    /// <param name="memory">
+    /// Page-aligned pointer to the backing memory. Must outlive the buffer
+    /// unless <paramref name="takeOwnership"/> is set.
+    /// </param>
+    /// <param name="length">The number of elements.</param>
+    /// <param name="takeOwnership">
+    /// When true the buffer frees <paramref name="memory"/> via
+    /// <see cref="NativeMemory.AlignedFree"/> on disposal.
+    /// </param>
+    /// <returns>A buffer view over the given memory.</returns>
+    public unsafe MemoryBuffer1D<T, Stride1D.Dense> Wrap1D<T>(
+        void* memory,
+        long length,
+        bool takeOwnership = false)
+        where T : unmanaged
+    {
+        Bind();
+        try
+        {
+            var buffer = new MetalMemoryBuffer(
+                this,
+                length,
+                Unsafe.SizeOf<T>(),
+                memory,
+                takeOwnership);
+            return new MemoryBuffer1D<T, Stride1D.Dense>(
+                this,
+                new ArrayView1D<T, Stride1D.Dense>(
+                    buffer.AsArrayView<T>(0, length),
+                    length,
+                    default));
+        }
+        catch
+        {
+            if (takeOwnership)
+                NativeMemory.AlignedFree(memory);
+            throw;
+        }
+    }
 
     /// <inheritdoc/>
     protected override Kernel LoadKernel(CompiledKernel compiledKernel) =>

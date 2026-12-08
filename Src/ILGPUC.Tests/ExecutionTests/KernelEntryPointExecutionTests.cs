@@ -54,4 +54,16 @@ public abstract class KernelEntryPointExecutionTests : ExecutionTestBase
             ["Kernels.Index3DKernel"],
             ["0", "1", "100", "101", "10000", "10001", "10100", "10101"]);
     }
+
+    [SkippableFact]
+    public async Task Index1DTailExtent_ProducesCorrectOutput()
+    {
+        // Extent 1027 = 13 * 79 never fills the last threadgroup: the
+        // dispatch must still cover the tail. Program prints the count of
+        // positions holding a wrong value, then the last element.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/KernelEntryPoint/Index1DTailExtent.cs",
+            ["Kernels.Index1DTailExtentKernel"],
+            ["0", "1027"]);
+    }
 }

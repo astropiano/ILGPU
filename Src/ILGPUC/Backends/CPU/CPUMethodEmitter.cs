@@ -37,6 +37,7 @@ sealed class CPUMethodEmitter(
 {
     private int _maskCounter;
     private HashSet<PhiValue> _handledMergePhis = [];
+    private HashSet<(PhiValue, int)> _handledPhiArgs = [];
 
     /// <summary>
     /// Gets the generation context.
@@ -70,6 +71,7 @@ sealed class CPUMethodEmitter(
     {
         _maskCounter = 0;
         _handledMergePhis = [];
+        _handledPhiArgs = [];
 
         bool isEntryPoint = method == context.Module.EntryPoint;
 
@@ -1413,7 +1415,11 @@ sealed class CPUMethodEmitter(
         EmitControlFlow(
             ifStmt.TrueBranch, placement, analysis, expressionEmitter);
         if (ifStmt.MergeBlock != null)
-            EmitPhiSelectsForBranch(ifStmt.MergeBlock, trueBlocks, am, analysis);
+        {
+            EmitPhiSelectsForBranch(
+                ifStmt.MergeBlock, trueBlocks, ifStmt.Block,
+                isTrueBranch: true, am, analysis);
+        }
         context.CloseScope();
 
         // False branch: activeMask = savedMask & !mask
@@ -1426,9 +1432,21 @@ sealed class CPUMethodEmitter(
             context.OpenScope();
             EmitControlFlow(
                 ifStmt.FalseBranch, placement, analysis, expressionEmitter);
-            if (ifStmt.MergeBlock != null)
-                EmitPhiSelectsForBranch(ifStmt.MergeBlock, falseBlocks, am, analysis);
             context.CloseScope();
+        }
+        if (ifStmt.MergeBlock != null &&
+            (ifStmt.FalseBranch.Elements.Count > 0 ||
+             HasMergePhiSourceFrom(ifStmt.MergeBlock, ifStmt.Block)))
+        {
+            // For an empty false branch the condition block jumps to the
+            // merge directly — phi arguments sourced from it still need a
+            // Select under the false-lane mask.
+            context.WriteLine(
+                $"CPUVectorIntrinsics.AndNotMask(" +
+                $"{am}, {savedMask}, {mask});");
+            EmitPhiSelectsForBranch(
+                ifStmt.MergeBlock, falseBlocks, ifStmt.Block,
+                isTrueBranch: false, am, analysis);
         }
 
         // Restore mask
@@ -2298,20 +2316,56 @@ sealed class CPUMethodEmitter(
     }
 
     /// <summary>
+    /// Returns true if any merge-block phi has an argument sourced from
+    /// <paramref name="condBlock"/> (a direct condition-block-to-merge edge).
+    /// </summary>
+    private static bool HasMergePhiSourceFrom(
+        BasicBlock mergeBlock, BasicBlock condBlock)
+    {
+        foreach (var value in mergeBlock.Values)
+        {
+            if (value is not PhiValue phi)
+                continue;
+            for (int i = 0; i < phi.NumArguments; i++)
+            {
+                if (phi.Sources[i] == condBlock)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// At the end of a branch, emits masked Select assignments for every phi in
     /// <paramref name="mergeBlock"/> whose corresponding predecessor block is
-    /// contained in <paramref name="branchBlocks"/>. This ensures each lane
-    /// receives the value from whichever branch it actually took.
+    /// contained in <paramref name="branchBlocks"/> — or which is the
+    /// condition block itself when this side's edge goes straight to merge.
+    /// This ensures each lane receives the value from whichever branch it
+    /// actually took. Arguments already emitted by a nested branch (tracked
+    /// in <see cref="_handledPhiArgs"/>) are skipped so an outer mask does
+    /// not clobber a finer-grained merge.
     /// </summary>
     private void EmitPhiSelectsForBranch(
         BasicBlock mergeBlock,
         HashSet<BasicBlock> branchBlocks,
+        BasicBlock condBlock,
+        bool isTrueBranch,
         string activeMask,
         VectorizationAnalysis analysis)
     {
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var typeEmitter = new TypeEmitter(context);
         var exprEmitter = new ExpressionEmitter(context, typeEmitter);
+
+        // For a direct condition-block-to-merge edge (empty branch), the
+        // condition block itself is the phi source. Successors[0] is the
+        // true-side target, Successors[1] the false-side target.
+        var edgeSuccessor = isTrueBranch
+            ? (condBlock.Successors.Length > 0
+                ? condBlock.Successors[0] : null)
+            : (condBlock.Successors.Length > 1
+                ? condBlock.Successors[1] : null);
+        bool condIsSource = edgeSuccessor == mergeBlock;
 
         foreach (var value in mergeBlock.Values)
         {
@@ -2320,7 +2374,16 @@ sealed class CPUMethodEmitter(
 
             for (int i = 0; i < phi.NumArguments; i++)
             {
-                if (!branchBlocks.Contains(phi.Sources[i]))
+                var source = phi.Sources[i];
+                bool fromBranch = branchBlocks.Contains(source);
+                bool fromCondEdge = condIsSource && source == condBlock;
+                if (!fromBranch && !fromCondEdge)
+                    continue;
+
+                // A phi argument already merged under a finer mask by a
+                // nested branch must not be re-selected under this
+                // (broader) branch mask.
+                if (!_handledPhiArgs.Add((phi, i)))
                     continue;
 
                 var phiVar = context.GetValueName(phi);

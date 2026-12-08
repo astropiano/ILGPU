@@ -57,4 +57,15 @@ public abstract class ArrayViewExecutionTests : ExecutionTestBase
             ["Kernels.SubViewKernel"],
             ["30", "40", "-1", "-1"]);
     }
+
+    [SkippableFact]
+    public async Task CopyFromCpu_ProducesCorrectOutput()
+    {
+        // Uploads via the ArrayView1D Dense CopyFromCPU overload and copies
+        // the data through a kernel.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/ArrayView/CopyFromCpu.cs",
+            ["Kernels.PassThroughKernel"],
+            ["3", "5", "7", "9"]);
+    }
 }

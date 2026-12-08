@@ -41,4 +41,15 @@ public abstract class BasicPhiExecutionTests : ExecutionTestBase
             ["Kernels.DeepPhiKernel"],
             ["3", "3", "3", "3"]);
     }
+
+    [SkippableFact]
+    public async Task NestedEmptyBranch_ProducesCorrectOutput()
+    {
+        // A short-circuit && produces nested conditionals sharing one merge
+        // block; each lane must merge the phi value from the edge it took.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/BasicPhi/NestedEmptyBranch.cs",
+            ["Kernels.NestedEmptyBranchKernel"],
+            ["2", "1540", "2054", "2568", "3082", "3596", "4110", "16"]);
+    }
 }

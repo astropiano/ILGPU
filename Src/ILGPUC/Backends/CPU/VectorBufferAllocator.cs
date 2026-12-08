@@ -72,12 +72,13 @@ sealed class VectorBufferAllocator
     public BufferPoolMetadata Allocate()
     {
         // Step 1: Build a linear position map for all values
-        var positionMap = BuildPositionMap();
+        var (positionMap, blockMap) = BuildPositionMap();
 
         // Step 2: Compute live intervals for vector buffer values
         int maxPosition = positionMap.Count > 0
             ? positionMap.Values.Max() : 0;
-        var intervals = ComputeLiveIntervals(positionMap, maxPosition);
+        var intervals = ComputeLiveIntervals(
+            positionMap, blockMap, maxPosition);
 
         // Step 3: Group by element type and run linear-scan allocation
         return LinearScanAllocate(intervals);
@@ -85,11 +86,13 @@ sealed class VectorBufferAllocator
 
     /// <summary>
     /// Assigns a sequential position number to every value by iterating blocks
-    /// in reverse post order.
+    /// in reverse post order and records the block each value is placed in.
     /// </summary>
-    private Dictionary<Value, int> BuildPositionMap()
+    private (Dictionary<Value, int> Positions, Dictionary<Value, BasicBlock> Blocks)
+        BuildPositionMap()
     {
         var map = new Dictionary<Value, int>();
+        var blocks = new Dictionary<Value, BasicBlock>();
         int pos = 0;
 
         foreach (var block in _method.Blocks)
@@ -101,10 +104,11 @@ sealed class VectorBufferAllocator
             {
                 var value = placedBlock[j];
                 map[value] = pos++;
+                blocks[value] = block;
             }
         }
 
-        return map;
+        return (map, blocks);
     }
 
     /// <summary>
@@ -123,6 +127,7 @@ sealed class VectorBufferAllocator
     /// </summary>
     private List<LiveInterval> ComputeLiveIntervals(
         Dictionary<Value, int> positionMap,
+        Dictionary<Value, BasicBlock> blockMap,
         int maxPosition)
     {
         var intervals = new List<LiveInterval>();
@@ -146,7 +151,7 @@ sealed class VectorBufferAllocator
 
                 int defPos = positionMap[value];
                 int lastUse = ComputeLastUse(
-                    value, positionMap, defPos, maxPosition);
+                    value, positionMap, blockMap, defPos, maxPosition);
 
                 // For loop-carried phi values (multi-argument phis): extend
                 // both start and end to cover the entire method. The
@@ -295,6 +300,7 @@ sealed class VectorBufferAllocator
     private static int ComputeLastUse(
         Value value,
         Dictionary<Value, int> positionMap,
+        Dictionary<Value, BasicBlock> blockMap,
         int defPos,
         int maxPosition)
     {
@@ -390,37 +396,77 @@ sealed class VectorBufferAllocator
             }
         }
 
-        // If this value is used by a value in a loop header block
-        // (a block that has a back-edge: one of its successors'
-        // successors points back to itself), the header is re-emitted
-        // on each loop iteration. The value must survive the entire
-        // loop to remain valid across re-emissions.
+        // If this value is used by a value in a block that is part of a
+        // loop (the block can be re-executed via a back-edge), the use is
+        // re-emitted/re-executed on each loop iteration. The value must
+        // survive the entire loop to remain valid across re-emissions.
         if (lastUse < maxPosition)
         {
             foreach (var use in value.Uses)
             {
-                // Find the block containing the use by walking
-                // transitive users until we find a BasicBlockValue.
-                BasicBlock? useBlock = FindUseBlock(use.Target, 4);
-                if (useBlock is null) continue;
-
-                // Check if useBlock is a loop header (has back-edge)
-                foreach (var succ in useBlock.Successors)
+                if (IsUsedInCycle(use.Target, positionMap, blockMap, 64))
                 {
-                    foreach (var succSucc in succ.Successors)
-                    {
-                        if (succSucc == useBlock)
-                        {
-                            lastUse = maxPosition;
-                            goto doneLoopCheck;
-                        }
-                    }
+                    lastUse = maxPosition;
+                    break;
                 }
             }
-            doneLoopCheck:;
         }
 
         return lastUse;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="target"/> — a use of some value —
+    /// resolves to a positioned consumer whose block can be re-executed
+    /// (lies on a CFG cycle). Non-positioned PureValue intermediates are
+    /// followed transitively to their positioned consumers.
+    /// </summary>
+    private static bool IsUsedInCycle(
+        Value target,
+        Dictionary<Value, int> positionMap,
+        Dictionary<Value, BasicBlock> blockMap,
+        int depth)
+    {
+        if (depth <= 0)
+            return false;
+        if (blockMap.TryGetValue(target, out var useBlock))
+            return CanReachItself(useBlock);
+        if (target is BasicBlock bb)
+            return CanReachItself(bb);
+        if (target is PureValue pv)
+        {
+            foreach (var use in pv.Uses)
+            {
+                if (IsUsedInCycle(
+                        use.Target, positionMap, blockMap, depth - 1))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="block"/> can reach itself through
+    /// successor edges — that is, the block is part of a loop and its
+    /// values may be re-executed at runtime.
+    /// </summary>
+    private static bool CanReachItself(BasicBlock block)
+    {
+        var visited = new HashSet<BasicBlock>();
+        var pending = new Stack<BasicBlock>();
+        foreach (var successor in block.Successors)
+            pending.Push(successor);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (current == block)
+                return true;
+            if (!visited.Add(current))
+                continue;
+            foreach (var successor in current.Successors)
+                pending.Push(successor);
+        }
+        return false;
     }
 
     /// <summary>
@@ -458,20 +504,6 @@ sealed class VectorBufferAllocator
         return result;
     }
 
-    /// <summary>
-    /// Walks transitive users to find the BasicBlock containing a value.
-    /// </summary>
-    private static BasicBlock? FindUseBlock(Value value, int depth)
-    {
-        if (depth <= 0) return null;
-        if (value is BasicBlockValue bbv) return bbv.BasicBlock;
-        foreach (var u in value.Uses)
-        {
-            var block = FindUseBlock(u.Target, depth - 1);
-            if (block != null) return block;
-        }
-        return null;
-    }
 
     /// <summary>
     /// Runs linear-scan allocation: groups intervals by element type,

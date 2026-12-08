@@ -292,6 +292,10 @@ sealed class CPUExpressionEmitter(
             {
                 BinaryArithmeticKind.Max => "System.Math.Max",
                 BinaryArithmeticKind.Min => "System.Math.Min",
+                BinaryArithmeticKind.Pow =>
+                    binary.BasicValueType == BasicValueType.Float32
+                        ? "MathF.Pow"
+                        : "System.Math.Pow",
                 _ => null
             };
             if (scalarMethod is not null)
@@ -319,6 +323,7 @@ sealed class CPUExpressionEmitter(
             BinaryArithmeticKind.Shr => "ShiftRight",
             BinaryArithmeticKind.Max => "Max",
             BinaryArithmeticKind.Min => "Min",
+            BinaryArithmeticKind.Pow => "Pow",
             _ => throw new System.NotSupportedException(
                 $"Binary op {binary.Kind} not supported")
         };
@@ -479,6 +484,19 @@ sealed class CPUExpressionEmitter(
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var elemType = (unary.Type is PrimitiveType pt)
             ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
+
+        // Rcp has no CPUMathIntrinsics counterpart — emit a per-lane
+        // reciprocal loop like the cast helpers do.
+        if (unary.Kind == UnaryArithmeticKind.Rcp)
+        {
+            var one = unary.BasicValueType == BasicValueType.Float64
+                ? "1.0"
+                : "1.0f";
+            context.WriteLine(
+                $"for (int _bi = 0; _bi < SIMDWidth; _bi++) " +
+                $"{result}[_bi] = {one} / {operand}[_bi];");
+            return;
+        }
 
         string? method = unary.Kind switch
         {

@@ -29,6 +29,7 @@ var testClasses = new[]
     "BasicIfExecutionTests",
     "KernelEntryPointExecutionTests",
     "ConvertExecutionTests",
+    "FloatLiteralExecutionTests",
     "ReinterpretCastExecutionTests",
     "LocalArrayExecutionTests",
     "GridExecutionTests",

@@ -39,4 +39,16 @@ public abstract class MemoryBufferExecutionTests : ExecutionTestBase
             ["Kernels.ScaleKernel"],
             ["10", "20", "30", "40"]);
     }
+
+    [SkippableFact]
+    public async Task BatchedLaunches_ProduceCorrectOutput()
+    {
+        // Four launches inside nested MetalStream.BeginBatch scopes; the
+        // shared command buffer commits at the outermost dispose and the
+        // Synchronize flush makes every launch visible to the readback.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/MemoryBuffer/BatchedLaunches.cs",
+            ["Kernels.ScaleKernel"],
+            ["10", "20", "30", "40"]);
+    }
 }

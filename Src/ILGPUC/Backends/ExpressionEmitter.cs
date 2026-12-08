@@ -493,33 +493,15 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
             BasicValueType.Int64 => primitive.Int64Value.ToString() + "L",
             BasicValueType.Float16 =>
                 IntrinsicEmitter.EmitHalfConstant(primitive.Float16Value.RawValue),
-            BasicValueType.Float32 => FormatFloat(primitive.Float32Value) + "f",
-            BasicValueType.Float64 => FormatFloat(primitive.Float64Value),
+            BasicValueType.Float32 =>
+                context.LanguageConfig.FormatSingleLiteral(
+                    primitive.Float32Value),
+            BasicValueType.Float64 =>
+                context.LanguageConfig.FormatDoubleLiteral(
+                    primitive.Float64Value),
             _ => "0"
         };
         return new Emitted(text, Prec.Atom);
-    }
-
-    /// <summary>
-    /// Formats a float constant, handling NaN and infinity special cases.
-    /// </summary>
-    private static string FormatFloat(float value)
-    {
-        if (float.IsNaN(value)) return "NAN";
-        if (float.IsPositiveInfinity(value)) return "INFINITY";
-        if (float.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", CultureInfo.InvariantCulture);
-    }
-
-    /// <summary>
-    /// Formats a double constant, handling NaN and infinity special cases.
-    /// </summary>
-    private static string FormatFloat(double value)
-    {
-        if (double.IsNaN(value)) return "NAN";
-        if (double.IsPositiveInfinity(value)) return "INFINITY";
-        if (double.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", CultureInfo.InvariantCulture);
     }
 
     #endregion

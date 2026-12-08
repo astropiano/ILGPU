@@ -137,6 +137,33 @@ abstract class LanguageConfiguration
         $"(({typeName}){{}})";
 
     /// <summary>
+    /// Formats a single-precision literal, including the type suffix.
+    /// Default: C-style <c>F6f</c> with <c>NANf</c>/<c>INFINITYf</c> for
+    /// special values. CPU override: <c>float.NaN</c> etc.
+    /// </summary>
+    public virtual string FormatSingleLiteral(float value)
+    {
+        if (float.IsNaN(value)) return "NANf";
+        if (float.IsPositiveInfinity(value)) return "INFINITYf";
+        if (float.IsNegativeInfinity(value)) return "-INFINITYf";
+        return value.ToString(
+            "F6", System.Globalization.CultureInfo.InvariantCulture) + "f";
+    }
+
+    /// <summary>
+    /// Formats a double-precision literal.
+    /// Default: C-style <c>F6</c> with <c>NAN</c>/<c>INFINITY</c> for
+    /// special values. CPU override: <c>double.NaN</c> etc.
+    /// </summary>
+    public virtual string FormatDoubleLiteral(double value)
+    {
+        if (double.IsNaN(value)) return "NAN";
+        if (double.IsPositiveInfinity(value)) return "INFINITY";
+        if (double.IsNegativeInfinity(value)) return "-INFINITY";
+        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
     /// Returns true if a global variable with the given address space can be
     /// declared at file/program scope. When false, the global must be emitted
     /// inside the kernel function body instead.

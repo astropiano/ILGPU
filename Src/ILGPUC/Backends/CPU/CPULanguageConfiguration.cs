@@ -132,6 +132,25 @@ sealed class CPULanguageConfiguration(int vectorWidth) : LanguageConfiguration
         $"default({typeName})";
 
     /// <inheritdoc/>
+    public override string FormatSingleLiteral(float value)
+    {
+        if (float.IsNaN(value)) return "float.NaN";
+        if (float.IsPositiveInfinity(value)) return "float.PositiveInfinity";
+        if (float.IsNegativeInfinity(value)) return "float.NegativeInfinity";
+        return value.ToString(
+            "F6", System.Globalization.CultureInfo.InvariantCulture) + "f";
+    }
+
+    /// <inheritdoc/>
+    public override string FormatDoubleLiteral(double value)
+    {
+        if (double.IsNaN(value)) return "double.NaN";
+        if (double.IsPositiveInfinity(value)) return "double.PositiveInfinity";
+        if (double.IsNegativeInfinity(value)) return "double.NegativeInfinity";
+        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <inheritdoc/>
     public override IntrinsicEmitter CreateIntrinsicEmitter() =>
         new CPUIntrinsicEmitter(vectorWidth);
 

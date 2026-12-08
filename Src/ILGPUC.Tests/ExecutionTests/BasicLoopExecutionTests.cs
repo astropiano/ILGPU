@@ -95,4 +95,15 @@ public abstract class BasicLoopExecutionTests : ExecutionTestBase
             ["Kernels.LoopInvariantCarryKernel"],
             ["11", "14", "17", "20", "23", "30", "37", "44"]);
     }
+
+    [SkippableFact]
+    public async Task SequentialLoopsCarry_ProducesCorrectOutput()
+    {
+        // A value produced between loops stays live across a third loop
+        // before its final use.
+        await VerifyProgramOutputWithToleranceAsync(
+            "TestPrograms/BasicLoop/SequentialLoopsCarry.cs",
+            ["Kernels.SequentialLoopsCarryKernel"],
+            ["7.4583397", "6.4583397"]);
+    }
 }

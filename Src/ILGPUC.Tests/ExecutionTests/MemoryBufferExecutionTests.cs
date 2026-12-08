@@ -51,4 +51,17 @@ public abstract class MemoryBufferExecutionTests : ExecutionTestBase
             ["Kernels.ScaleKernel"],
             ["10", "20", "30", "40"]);
     }
+
+    [SkippableFact]
+    public async Task WrapHostBuffer_ProducesCorrectOutput()
+    {
+        // On Metal, Wrap1D wraps caller-owned aligned pages as an MTLBuffer
+        // with ownership transferred to the driver deallocator; elsewhere
+        // the program uses a managed upload. Both paths read the same
+        // values through the kernel.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/MemoryBuffer/WrapHostBuffer.cs",
+            ["Kernels.ScaleKernel"],
+            ["20", "40", "60", "80"]);
+    }
 }

@@ -1534,6 +1534,12 @@ sealed class CPUMethodEmitter(
         EmitLoopPhiBackEdges(
             loopPhis, analysis, wConfig, wExprEmitter, am);
 
+        // Capture breaker conditions before the header re-emission
+        // overwrites their buffers with next-iteration values — the
+        // break-exclusion below must test what the body actually saw.
+        var savedBreakConds = EmitSaveBreakConditions(
+            whileLoop.Loop, headerBlock, analysis, maskId);
+
         // Re-compute header values for next iteration's condition.
         // forceNeedsVariable avoids re-declaring with 'var'.
         EmitBasicBlockValuesOnly(
@@ -1557,7 +1563,9 @@ sealed class CPUMethodEmitter(
             // CompareValues besides the loop condition. These represent
             // break/continue conditions from inner branches. Exclude
             // breaking lanes from the continuation mask.
-            EmitBreakExclusion(whileLoop.Loop, headerBlock, analysis, am);
+            EmitBreakExclusion(
+                whileLoop.Loop, headerBlock, analysis, am,
+                savedBreakConds);
 
             context.WriteLine(
                 $"if (!CPUVectorIntrinsics.Any({am})) break;");
@@ -1702,6 +1710,12 @@ sealed class CPUMethodEmitter(
             context.WriteLine($"{varName} {incrementOp} {step};");
         }
 
+        // Capture breaker conditions before the header re-emission
+        // overwrites their buffers with next-iteration values — the
+        // break-exclusion below must test what the body actually saw.
+        var savedBreakConds = EmitSaveBreakConditions(
+            forLoop.Loop, headerBlock, analysis, maskId);
+
         // Re-compute header values for next iteration's condition.
         // forceNeedsVariable avoids re-declaring with 'var'.
         EmitBasicBlockValuesOnly(
@@ -1742,7 +1756,9 @@ sealed class CPUMethodEmitter(
                 }
             }
 
-            EmitBreakExclusion(forLoop.Loop, headerBlock, analysis, am);
+            EmitBreakExclusion(
+                forLoop.Loop, headerBlock, analysis, am,
+                savedBreakConds);
 
             context.WriteLine(
                 $"if (!CPUVectorIntrinsics.Any({am})) break;");
@@ -2228,6 +2244,42 @@ sealed class CPUMethodEmitter(
     }
 
     /// <summary>
+    /// Captures the current value of every non-scalar loop-breaker
+    /// condition into a saved mask and returns a map from condition value
+    /// to saved-mask name. The epilogue's header re-emission overwrites
+    /// the breaker condition buffers with next-iteration values, but the
+    /// break-exclusion must test the conditions the body actually saw.
+    /// </summary>
+    private Dictionary<Value, string> EmitSaveBreakConditions(
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
+        BasicBlock headerBlock,
+        VectorizationAnalysis analysis,
+        int maskId)
+    {
+        var saved = new Dictionary<Value, string>();
+        int k = 0;
+        foreach (var breaker in loop.Breakers)
+        {
+            if (breaker == headerBlock)
+                continue;
+            if (breaker.TerminationKind != BlockTerminationKind.Conditional)
+                continue;
+            var termCond = breaker.TerminationValue;
+            if (termCond is null || analysis.IsScalar(termCond))
+                continue;
+            if (!context.NeedsVariable(termCond))
+                continue;
+
+            var name = $"savedBreakCond_{maskId}_{k++}";
+            context.WriteLine(
+                $"var {name} = CPUVectorIntrinsics.CopyMask(" +
+                $"{context.GetValueName(termCond)});");
+            saved[termCond] = name;
+        }
+        return saved;
+    }
+
+    /// <summary>
     /// Emits AndNotMask/AndMask for inner break conditions in a loop.
     /// Breaker blocks (non-header blocks with exits outside the loop)
     /// have conditional branches where one successor exits the loop.
@@ -2238,7 +2290,8 @@ sealed class CPUMethodEmitter(
         Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
         BasicBlock headerBlock,
         VectorizationAnalysis analysis,
-        string activeMask)
+        string activeMask,
+        Dictionary<Value, string>? savedConditions = null)
     {
         foreach (var breaker in loop.Breakers)
         {
@@ -2256,7 +2309,11 @@ sealed class CPUMethodEmitter(
             var succs = breaker.Successors;
             bool trueIsBreak = succs.Length >= 2
                 && !loop.AllMembers.Contains(succs[0]);
-            var breakCond = context.GetValueName(termCond);
+            var breakCond =
+                savedConditions != null &&
+                savedConditions.TryGetValue(termCond, out var savedName)
+                    ? savedName
+                    : context.GetValueName(termCond);
             if (trueIsBreak)
                 context.WriteLine(
                     $"CPUVectorIntrinsics.AndNotMask(" +

@@ -85,30 +85,93 @@ sealed class VectorBufferAllocator
     }
 
     /// <summary>
-    /// Assigns a sequential position number to every value by iterating blocks
-    /// in reverse post order and records the block each value is placed in.
+    /// Assigns a sequential position number to every value by walking the
+    /// reconstructed control-flow structure in emission order — the same
+    /// order <see cref="CPUMethodEmitter"/> writes the generated code.
+    /// This matters because <see cref="Method.Blocks"/> order can place a
+    /// loop's exit block before its body blocks, while the emitter writes
+    /// the body inside the loop statement and the exit afterwards; liveness
+    /// intervals computed from the wrong order allow pool slots to be
+    /// reused while still live.
     /// </summary>
     private (Dictionary<Value, int> Positions, Dictionary<Value, BasicBlock> Blocks)
         BuildPositionMap()
     {
-        var map = new Dictionary<Value, int>();
-        var blocks = new Dictionary<Value, BasicBlock>();
-        int pos = 0;
+        var builder = new PositionMapBuilder(_codePlacement);
+        var structure = ControlFlowReconstructor.Reconstruct(_method);
+        builder.WalkStructure(structure, skip: null);
+        return (builder.Positions, builder.Blocks);
+    }
 
-        foreach (var block in _method.Blocks)
+    /// <summary>
+    /// Assigns positions to a block's values in placement order; values
+    /// already positioned (a loop header's epilogue re-emission) keep
+    /// their first-emission position.
+    /// </summary>
+    private sealed class PositionMapBuilder(CodePlacement placement)
+    {
+        public Dictionary<Value, int> Positions { get; } = new();
+        public Dictionary<Value, BasicBlock> Blocks { get; } = new();
+        private int _pos;
+
+        private void AssignBlock(BasicBlock block)
         {
-            if (!_codePlacement.TryGetPlacedBlock(block, out var placedBlock))
-                continue;
+            if (!placement.TryGetPlacedBlock(block, out var placedBlock))
+                return;
 
             for (int j = 0; j < placedBlock.Count; j++)
             {
                 var value = placedBlock[j];
-                map[value] = pos++;
-                blocks[value] = block;
+                // A while/for loop header's values are emitted twice
+                // (prologue and per-iteration epilogue); the first
+                // emission determines the position.
+                if (Positions.ContainsKey(value))
+                    continue;
+                Positions[value] = _pos++;
+                Blocks[value] = block;
             }
         }
 
-        return (map, blocks);
+        public void WalkStructure(
+            ControlFlowStructure structure, BasicBlock? skip)
+        {
+            foreach (var element in structure.Elements)
+            {
+                switch (element)
+                {
+                    case BasicBlock block:
+                        if (block != skip)
+                            AssignBlock(block);
+                        break;
+                    case IfStatement ifStmt:
+                        WalkStructure(ifStmt.TrueBranch, null);
+                        WalkStructure(ifStmt.FalseBranch, null);
+                        break;
+                    case WhileLoop or ForLoop:
+                        var loop = (LoopStatement)element;
+                        var header = loop.Loop.Headers[0];
+                        // Prologue emission of the header, then the body
+                        // (which lists the header as its first element —
+                        // the emitter skips it there).
+                        AssignBlock(header);
+                        WalkStructure(loop.Body, header);
+                        break;
+                    case DoWhileLoop doWhile:
+                        // The header is emitted inside the do-while body.
+                        WalkStructure(doWhile.Body, null);
+                        break;
+                    case SwitchStatement switchStmt:
+                        foreach (var (_, body) in switchStmt.Cases)
+                            WalkStructure(body, null);
+                        WalkStructure(switchStmt.DefaultCase, null);
+                        break;
+                    case UnstructuredRegion region:
+                        foreach (var regionBlock in region.Blocks)
+                            AssignBlock(regionBlock);
+                        break;
+                }
+            }
+        }
     }
 
     /// <summary>

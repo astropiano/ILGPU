@@ -101,6 +101,31 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
             // that is also accessible by the GPU (unified memory).
             NativePtr = MetalAPI.GetBufferContents(MetalBuffer);
         }
+
+        if (accelerator.DefaultStream is MetalStream ms)
+        {
+            _createStream = ms;
+            _createStreamSeq = ms.CommitSequence;
+        }
+    }
+
+    /// <summary>
+    /// The stream this buffer was allocated on and that stream's
+    /// <see cref="MetalStream.CommitSequence"/> at the time. While the
+    /// sequence is unchanged, no committed command buffer can reference this
+    /// buffer — CPU copies then need no conservative stream drain.
+    /// </summary>
+    private MetalStream? _createStream;
+    private long _createStreamSeq = -1;
+
+    private void SyncIfPotentiallyInUse(AcceleratorStream stream)
+    {
+        if (stream is not MetalStream ms
+            || !ReferenceEquals(ms, _createStream)
+            || ms.CommitSequence != _createStreamSeq)
+        {
+            stream.Synchronize();
+        }
     }
 
     /// <summary>
@@ -147,6 +172,12 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
             $"Failed to wrap {LengthInBytes} bytes as a Metal buffer");
 
         NativePtr = MetalAPI.GetBufferContents(MetalBuffer);
+
+        if (accelerator.DefaultStream is MetalStream ms)
+        {
+            _createStream = ms;
+            _createStreamSeq = ms.CommitSequence;
+        }
     }
 
     /// <summary>
@@ -182,8 +213,8 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
         if (targetView.Length == 0)
             return;
 
-        // Synchronize to ensure no in-flight GPU work on this buffer.
-        stream.Synchronize();
+        // Synchronize only if submitted work could reference this buffer.
+        SyncIfPotentiallyInUse(stream);
 
         var ptr = targetView.LoadEffectiveAddressAsPtr();
         Unsafe.InitBlock(
@@ -201,8 +232,8 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
         if (sourceView.Length == 0)
             return;
 
-        // Synchronize to ensure GPU is done with the source buffer.
-        stream.Synchronize();
+        // Synchronize only if submitted work could reference this buffer.
+        SyncIfPotentiallyInUse(stream);
 
         var src = sourceView.LoadEffectiveAddressAsPtr();
         var dst = targetView.LoadEffectiveAddressAsPtr();
@@ -221,8 +252,8 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
         if (sourceView.Length == 0)
             return;
 
-        // Synchronize to ensure GPU is done with the target buffer.
-        stream.Synchronize();
+        // Synchronize only if submitted work could reference this buffer.
+        SyncIfPotentiallyInUse(stream);
 
         var src = sourceView.LoadEffectiveAddressAsPtr();
         var dst = targetView.LoadEffectiveAddressAsPtr();

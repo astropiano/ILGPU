@@ -48,6 +48,17 @@ public sealed class MetalStream : AcceleratorStream
     private int _batchDepth;
 
     /// <summary>
+    /// The open compute command encoder accumulating kernel dispatches on
+    /// <see cref="_pendingCommandBuffer"/> while a batch scope is active.
+    /// Sharing one encoder across launches saves the per-launch
+    /// encoder-creation and endEncoding cost — the dominant CPU-side
+    /// overhead for many-small-kernel workloads. Metal has no other encoder
+    /// kinds in this backend (copies are memcpy on shared-mode buffers), so
+    /// no other encoder ever interleaves on the pending buffer.
+    /// </summary>
+    private IntPtr _pendingEncoder;
+
+    /// <summary>
     /// Lock for synchronization operations.
     /// </summary>
     private readonly object _syncLock = new();
@@ -132,6 +143,57 @@ public sealed class MetalStream : AcceleratorStream
     }
 
     /// <summary>
+    /// Monotonic count of command buffers committed on this stream. A buffer
+    /// that records this value at creation can tell whether ANY submitted
+    /// work could possibly reference it — used to skip conservative syncs.
+    /// </summary>
+    internal long CommitSequence;
+
+
+    /// <summary>
+    /// Returns a compute command encoder for a kernel launch on
+    /// <paramref name="commandBuffer"/>: while a <see cref="BeginBatch"/>
+    /// scope is active, the shared encoder on the pending command buffer —
+    /// otherwise a fresh encoder. Pair with
+    /// <see cref="ReleaseComputeEncoder"/>: batch launches leave the shared
+    /// encoder open so the next dispatch can rebind into it.
+    /// </summary>
+    /// <param name="commandBuffer">
+    /// The command buffer the launch was issued on (from
+    /// <see cref="CreateCommandBuffer"/>).
+    /// </param>
+    /// <returns>Handle to the compute command encoder to encode into.</returns>
+    public IntPtr AcquireComputeEncoder(IntPtr commandBuffer)
+    {
+        lock (_syncLock)
+        {
+            if (_batchDepth > 0 && commandBuffer == _pendingCommandBuffer)
+            {
+                if (_pendingEncoder == IntPtr.Zero)
+                    _pendingEncoder =
+                        MetalAPI.NewComputeCommandEncoder(commandBuffer);
+                return _pendingEncoder;
+            }
+            return MetalAPI.NewComputeCommandEncoder(commandBuffer);
+        }
+    }
+
+    /// <summary>
+    /// Finishes a launch's encoding: ends the encoder unless it is the shared
+    /// batch encoder, which stays open for the next launch and is ended when
+    /// the pending command buffer is flushed.
+    /// </summary>
+    public void ReleaseComputeEncoder(IntPtr encoder)
+    {
+        lock (_syncLock)
+        {
+            if (_batchDepth > 0 && encoder == _pendingEncoder)
+                return;
+        }
+        MetalAPI.EndEncoding(encoder);
+    }
+
+    /// <summary>
     /// Commits a command buffer for execution and tracks it for synchronization.
     /// </summary>
     /// <param name="commandBuffer">The command buffer to commit.</param>
@@ -153,6 +215,7 @@ public sealed class MetalStream : AcceleratorStream
             _lastCommandBuffer = commandBuffer;
         }
 
+        CommitSequence++;
         MetalAPI.Commit(commandBuffer);
     }
 
@@ -170,6 +233,7 @@ public sealed class MetalStream : AcceleratorStream
                 return;
             }
 
+            CommitSequence++;
             MetalAPI.Commit(commandBuffer);
             MetalAPI.WaitUntilCompleted(commandBuffer);
 
@@ -204,9 +268,15 @@ public sealed class MetalStream : AcceleratorStream
     /// </summary>
     private void FlushPending_Locked(bool waitForCompletion)
     {
+        if (_pendingEncoder != IntPtr.Zero)
+        {
+            MetalAPI.EndEncoding(_pendingEncoder);
+            _pendingEncoder = IntPtr.Zero;
+        }
         if (_pendingCommandBuffer == IntPtr.Zero)
             return;
 
+        CommitSequence++;
         MetalAPI.Commit(_pendingCommandBuffer);
         if (waitForCompletion)
         {

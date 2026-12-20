@@ -31,7 +31,7 @@ sealed class MetalLauncherEmitter : PerArgumentLauncherEmitter
             ".GetCombinedSharedMemoryConfig(launchConfig);");
         ctx.WriteLine("var commandBuffer = metalStream.CreateCommandBuffer();");
         ctx.WriteLine(
-            "var encoder = MetalAPI.NewComputeCommandEncoder(commandBuffer);");
+            "var encoder = metalStream.AcquireComputeEncoder(commandBuffer);");
         ctx.WriteLine("");
         ctx.WriteLine(
             "MetalAPI.SetComputePipelineState(encoder, metalKernel.PipelineState);");
@@ -146,7 +146,7 @@ sealed class MetalLauncherEmitter : PerArgumentLauncherEmitter
             ctx.DecrementIndent();
         }
         ctx.WriteLine("");
-        ctx.WriteLine("MetalAPI.EndEncoding(encoder);");
+        ctx.WriteLine("metalStream.ReleaseComputeEncoder(encoder);");
         ctx.WriteLine("metalStream.CommitCommandBuffer(commandBuffer);");
     }
 }

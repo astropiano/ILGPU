@@ -137,6 +137,30 @@ abstract class LanguageConfiguration
         $"(({typeName}){{}})";
 
     /// <summary>
+    /// Formats a float constant, handling NaN and infinity special cases.
+    /// Default: C-style <c>NAN</c>/<c>INFINITY</c> literals.
+    /// </summary>
+    public virtual string FormatFloatConstant(float value)
+    {
+        if (float.IsNaN(value)) return "NAN";
+        if (float.IsPositiveInfinity(value)) return "INFINITY";
+        if (float.IsNegativeInfinity(value)) return "-INFINITY";
+        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) + "f";
+    }
+
+    /// <summary>
+    /// Formats a double constant, handling NaN and infinity special cases.
+    /// Default: C-style <c>NAN</c>/<c>INFINITY</c> literals.
+    /// </summary>
+    public virtual string FormatDoubleConstant(double value)
+    {
+        if (double.IsNaN(value)) return "NAN";
+        if (double.IsPositiveInfinity(value)) return "INFINITY";
+        if (double.IsNegativeInfinity(value)) return "-INFINITY";
+        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
     /// Returns true if a global variable with the given address space can be
     /// declared at file/program scope. When false, the global must be emitted
     /// inside the kernel function body instead.

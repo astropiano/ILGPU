@@ -730,6 +730,19 @@ sealed class CPUMethodEmitter(
                             $"new {bcastType}[SIMDWidth];");
                     }
                 }
+                else if (value is UnaryArithmeticValue unary
+                    && unary.Kind == UnaryArithmeticKind.Rcp
+                    && !analysis.IsScalar(unary))
+                {
+                    // Vectorized Rcp lowers to Broadcast(1) + Divide —
+                    // declare the broadcast temp.
+                    var bcastType = unary.Type is PrimitiveType upt
+                        ? config.GetPrimitiveTypeName(upt.BasicValueType)
+                        : "float";
+                    context.WriteLine(
+                        $"var _bcast_tmp_{value.Id} = " +
+                        $"new {bcastType}[SIMDWidth];");
+                }
                 else if (value is CompareValue cmp && !analysis.IsScalar(cmp))
                 {
                     bool lScalar = analysis.IsScalar(cmp.Left);
@@ -896,7 +909,7 @@ sealed class CPUMethodEmitter(
         foreach (var value in placedBlock)
         {
             if (value is PhiValue phi)
-                EmitPhiValue(phi, analysis);
+                EmitPhiValue(phi, analysis, expressionEmitter);
         }
 
         // Emit all non-phi values
@@ -1010,7 +1023,10 @@ sealed class CPUMethodEmitter(
     /// Emits a phi value. Phis handled via Select in branch emitters are skipped;
     /// others fall back to a simple first-source assignment.
     /// </summary>
-    private void EmitPhiValue(PhiValue phi, VectorizationAnalysis analysis)
+    private void EmitPhiValue(
+        PhiValue phi,
+        VectorizationAnalysis analysis,
+        CPUExpressionEmitter expressionEmitter)
     {
         // Phis in if-statement merge blocks are already handled by
         // EmitPhiSelectsForBranch; no assignment needed here.
@@ -1022,6 +1038,20 @@ sealed class CPUMethodEmitter(
 
         var varName = context.GetValueName(phi);
         var arg = phi.Arguments[0];
+
+        // A non-scalar argument without a materialized variable cannot
+        // be inlined as a scalar expression — emit the operation
+        // directly into the phi's storage.
+        if (arg is not PrimitiveValue and not PhiValue
+            && arg is Value<Method> methodArg
+            && !context.NeedsVariable(arg)
+            && !analysis.IsScalar(arg)
+            && !analysis.IsScalar(phi))
+        {
+            context.SetValueName(arg, varName);
+            EmitValue(methodArg, analysis, expressionEmitter);
+            return;
+        }
 
         // Resolve the incoming value — PrimitiveValues and other
         // inlined values need the expression emitter, not GetValueName
@@ -1368,7 +1398,7 @@ sealed class CPUMethodEmitter(
                     ifStmt.TrueBranch, placement, analysis, expressionEmitter);
                 if (ifStmt.MergeBlock != null)
                     EmitScalarPhiAssignments(
-                        ifStmt.MergeBlock, sTrueBlocks, analysis);
+                        ifStmt.MergeBlock, sTrueBlocks, analysis, expressionEmitter);
                 context.CloseScope();
 
                 if (ifStmt.FalseBranch.Elements.Count > 0)
@@ -1379,7 +1409,7 @@ sealed class CPUMethodEmitter(
                         ifStmt.FalseBranch, placement, analysis, expressionEmitter);
                     if (ifStmt.MergeBlock != null)
                         EmitScalarPhiAssignments(
-                            ifStmt.MergeBlock, sFalseBlocks, analysis);
+                            ifStmt.MergeBlock, sFalseBlocks, analysis, expressionEmitter);
                     context.CloseScope();
                 }
             }
@@ -1514,7 +1544,7 @@ sealed class CPUMethodEmitter(
 
         // Emit back-edge Selects for loop-carried phis (am = continuing lanes)
         EmitLoopPhiBackEdges(
-            loopPhis, analysis, wConfig, wExprEmitter, am);
+            loopPhis, analysis, wConfig, wExprEmitter, expressionEmitter, am);
 
         // Re-compute header values for next iteration's condition.
         // forceNeedsVariable avoids re-declaring with 'var'.
@@ -1658,7 +1688,7 @@ sealed class CPUMethodEmitter(
 
         // Emit back-edge Selects for non-induction loop-carried phis
         EmitLoopPhiBackEdges(
-            loopPhis, analysis, config, exprEmitter, am);
+            loopPhis, analysis, config, exprEmitter, expressionEmitter, am);
 
         // Emit induction variable increment
         var step = exprEmitter.EmitExpression(inductionVar.StepValue);
@@ -1848,7 +1878,7 @@ sealed class CPUMethodEmitter(
                     var caseBlocks = new HashSet<BasicBlock>();
                     CollectDirectBlocks(body, caseBlocks);
                     EmitScalarPhiAssignments(
-                        switchStmt.MergeBlock, caseBlocks, analysis);
+                        switchStmt.MergeBlock, caseBlocks, analysis, expressionEmitter);
                 }
                 context.WriteLine("break;");
                 context.CloseScope();
@@ -1865,7 +1895,7 @@ sealed class CPUMethodEmitter(
                     var defaultBlocks = new HashSet<BasicBlock>();
                     CollectDirectBlocks(switchStmt.DefaultCase, defaultBlocks);
                     EmitScalarPhiAssignments(
-                        switchStmt.MergeBlock, defaultBlocks, analysis);
+                        switchStmt.MergeBlock, defaultBlocks, analysis, expressionEmitter);
                 }
                 context.WriteLine("break;");
                 context.CloseScope();
@@ -1998,8 +2028,29 @@ sealed class CPUMethodEmitter(
         VectorizationAnalysis analysis,
         CPULanguageConfiguration config,
         ExpressionEmitter exprEmitter,
+        CPUExpressionEmitter cpuExprEmitter,
         string activeMask)
     {
+        // Resolves a phi operand to a name usable in generated code.
+        // Non-scalar values without a materialized variable cannot be
+        // inlined as scalar expressions — emit the operation into a
+        // temporary buffer and use its name.
+        string ResolvePhiOperand(Value v)
+        {
+            if (context.NeedsVariable(v) || v is PhiValue)
+                return context.GetValueName(v);
+            if (v is PrimitiveValue || analysis.IsScalar(v)
+                || v is not Value<Method> methodV)
+                return exprEmitter.EmitExpression(v);
+            var tmpName = $"_phiarg_{v.Id}";
+            var tmpElem = v.Type is PrimitiveType vpt
+                ? config.GetPrimitiveTypeName(vpt.BasicValueType) : "int";
+            context.WriteLine($"var {tmpName} = new {tmpElem}[SIMDWidth];");
+            context.SetValueName(v, tmpName);
+            EmitValue(methodV, analysis, cpuExprEmitter);
+            return tmpName;
+        }
+
         foreach (var (phi, _, backEdge) in loopPhis)
         {
             var phiVar = context.GetValueName(phi);
@@ -2021,9 +2072,7 @@ sealed class CPUMethodEmitter(
                 {
                     int otherIdx = 1 - selfIdx;
                     var otherArg = innerPhi.Arguments[otherIdx];
-                    var otherVal = context.NeedsVariable(otherArg)
-                        ? context.GetValueName(otherArg)
-                        : exprEmitter.EmitExpression(otherArg);
+                    var otherVal = ResolvePhiOperand(otherArg);
 
                     // Find the condition: the inner phi's source blocks
                     // correspond to the if/else branches. The source block
@@ -2086,9 +2135,7 @@ sealed class CPUMethodEmitter(
                     // with the phi's own variable, not its arguments.
                     if (isLoopExit)
                     {
-                        var innerPhiVar = context.NeedsVariable(backEdge)
-                            ? context.GetValueName(backEdge)
-                            : exprEmitter.EmitExpression(backEdge);
+                        var innerPhiVar = ResolvePhiOperand(backEdge);
                         var elemType2 = phi.Type is PrimitiveType pt2
                             ? config.GetPrimitiveTypeName(pt2.BasicValueType)
                             : "int";
@@ -2136,12 +2183,8 @@ sealed class CPUMethodEmitter(
 
                 // Resolve each operand: use pool name if vectorized,
                 // broadcast if scalar, or inline expression.
-                string ResolveForSelect(Value val)
-                {
-                    if (context.NeedsVariable(val))
-                        return context.GetValueName(val);
-                    return exprEmitter.EmitExpression(val);
-                }
+                string ResolveForSelect(Value val) =>
+                    ResolvePhiOperand(val);
 
                 var cond = ResolveForSelect(pred.Condition);
                 var trueVal = ResolveForSelect(pred.TrueValue);
@@ -2187,19 +2230,18 @@ sealed class CPUMethodEmitter(
             }
             else if (analysis.IsScalar(phi))
             {
-                // Scalar phi: simple assignment
-                var newVal = (analysis.IsScalar(backEdge)
-                    || !context.NeedsVariable(backEdge))
+                // Scalar phi: simple assignment. A non-scalar back-edge
+                // resolves to a vector buffer — take lane 0.
+                var newVal = analysis.IsScalar(backEdge)
+                    || backEdge is PrimitiveValue
                     ? exprEmitter.EmitExpression(backEdge)
-                    : context.GetValueName(backEdge);
+                    : ResolvePhiOperand(backEdge) + "[0]";
                 context.WriteLine($"{phiVar} = {newVal};");
             }
             else
             {
                 // Vectorized phi with non-Predicate back-edge
-                var newVal = context.NeedsVariable(backEdge)
-                    ? context.GetValueName(backEdge)
-                    : exprEmitter.EmitExpression(backEdge);
+                var newVal = ResolvePhiOperand(backEdge);
                 var selType = phi.Type is PrimitiveType spt
                     ? config.GetPrimitiveTypeName(spt.BasicValueType) : "int";
                 context.WriteLine(
@@ -2253,7 +2295,8 @@ sealed class CPUMethodEmitter(
     private void EmitScalarPhiAssignments(
         BasicBlock mergeBlock,
         HashSet<BasicBlock> branchBlocks,
-        VectorizationAnalysis analysis)
+        VectorizationAnalysis analysis,
+        CPUExpressionEmitter expressionEmitter)
     {
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var typeEmitter = new TypeEmitter(context);
@@ -2271,6 +2314,21 @@ sealed class CPUMethodEmitter(
 
                 var phiVar = context.GetValueName(phi);
                 var arg = phi.Arguments[i];
+
+                // A non-scalar argument without a materialized variable
+                // cannot be inlined as a scalar expression — emit the
+                // operation directly into the phi's storage.
+                if (arg is not PrimitiveValue and not PhiValue
+                    && arg is Value<Method> methodArg
+                    && !context.NeedsVariable(arg)
+                    && !analysis.IsScalar(arg)
+                    && !analysis.IsScalar(phi))
+                {
+                    context.SetValueName(arg, phiVar);
+                    EmitValue(methodArg, analysis, expressionEmitter);
+                    _handledMergePhis.Add(phi);
+                    continue;
+                }
 
                 string source;
                 if (arg is PrimitiveValue || !context.NeedsVariable(arg))

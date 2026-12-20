@@ -127,6 +127,33 @@ sealed class VectorBufferAllocator
     {
         var intervals = new List<LiveInterval>();
 
+        // Loop membership by block: a use inside a loop can be re-emitted
+        // at every iteration (header re-emission, back-edge phis), so the
+        // operand must stay live until the loop's last positioned value.
+        var loops = _method.CreateLoops();
+        var loopLastPos = new Dictionary<BasicBlock, int>();
+        for (int li = 0; li < loops.Count; li++)
+        {
+            var loop = loops[li];
+            int loopEnd = 0;
+            foreach (var member in loop.AllMembers)
+            {
+                if (!_codePlacement.TryGetPlacedBlock(
+                    member, out var memberBlock))
+                    continue;
+                foreach (var memberValue in memberBlock)
+                    if (positionMap.TryGetValue(memberValue, out int p)
+                        && p > loopEnd)
+                        loopEnd = p;
+            }
+            foreach (var member in loop.AllMembers)
+            {
+                if (!loopLastPos.TryGetValue(member, out int existing)
+                    || loopEnd > existing)
+                    loopLastPos[member] = loopEnd;
+            }
+        }
+
         foreach (var block in _method.Blocks)
         {
             if (!_codePlacement.TryGetPlacedBlock(block, out var placedBlock))
@@ -146,7 +173,7 @@ sealed class VectorBufferAllocator
 
                 int defPos = positionMap[value];
                 int lastUse = ComputeLastUse(
-                    value, positionMap, defPos, maxPosition);
+                    value, positionMap, defPos, maxPosition, loopLastPos);
 
                 // For loop-carried phi values (multi-argument phis): extend
                 // both start and end to cover the entire method. The
@@ -255,6 +282,13 @@ sealed class VectorBufferAllocator
             if (lScalar != rScalar)
                 return $"_bcast_{GetVarNameForValue(value)}";
         }
+        else if (value is UnaryArithmeticValue unary
+            && unary.Kind == UnaryArithmeticKind.Rcp
+            && !_analysis.IsScalar(unary))
+        {
+            // Vectorized Rcp lowers to Broadcast(1) + Divide.
+            return $"_bcast_{GetVarNameForValue(value)}";
+        }
 
         return null;
     }
@@ -276,6 +310,11 @@ sealed class VectorBufferAllocator
                 return _config.GetPrimitiveTypeName(cpt.BasicValueType);
             return "int";
         }
+        else if (value is UnaryArithmeticValue unary)
+        {
+            if (unary.Type is PrimitiveType upt)
+                return _config.GetPrimitiveTypeName(upt.BasicValueType);
+        }
 
         return null;
     }
@@ -296,7 +335,8 @@ sealed class VectorBufferAllocator
         Value value,
         Dictionary<Value, int> positionMap,
         int defPos,
-        int maxPosition)
+        int maxPosition,
+        Dictionary<BasicBlock, int> loopLastPos)
     {
         int lastUse = defPos;
 
@@ -390,34 +430,24 @@ sealed class VectorBufferAllocator
             }
         }
 
-        // If this value is used by a value in a loop header block
-        // (a block that has a back-edge: one of its successors'
-        // successors points back to itself), the header is re-emitted
-        // on each loop iteration. The value must survive the entire
-        // loop to remain valid across re-emissions.
-        if (lastUse < maxPosition)
+        // If this value is used by a value inside a loop, the use can be
+        // re-emitted on every iteration (loop headers are emitted once
+        // before the loop and once per back-edge). The value must stay
+        // live until the loop's last positioned value — the 2-hop
+        // back-edge check this replaced missed uses in loops whose body
+        // spans more than one block.
+        foreach (var use in value.Uses)
         {
-            foreach (var use in value.Uses)
-            {
-                // Find the block containing the use by walking
-                // transitive users until we find a BasicBlockValue.
-                BasicBlock? useBlock = FindUseBlock(use.Target, 4);
-                if (useBlock is null) continue;
+            // Find the block containing the use by walking
+            // transitive users until we find a BasicBlockValue.
+            BasicBlock? useBlock = FindUseBlock(use.Target, 4);
+            if (useBlock is null) continue;
 
-                // Check if useBlock is a loop header (has back-edge)
-                foreach (var succ in useBlock.Successors)
-                {
-                    foreach (var succSucc in succ.Successors)
-                    {
-                        if (succSucc == useBlock)
-                        {
-                            lastUse = maxPosition;
-                            goto doneLoopCheck;
-                        }
-                    }
-                }
+            if (loopLastPos.TryGetValue(useBlock, out int loopEnd)
+                && loopEnd > lastUse)
+            {
+                lastUse = loopEnd;
             }
-            doneLoopCheck:;
         }
 
         return lastUse;

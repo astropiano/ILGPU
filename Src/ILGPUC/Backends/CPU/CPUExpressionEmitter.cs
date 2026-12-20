@@ -292,6 +292,9 @@ sealed class CPUExpressionEmitter(
             {
                 BinaryArithmeticKind.Max => "System.Math.Max",
                 BinaryArithmeticKind.Min => "System.Math.Min",
+                BinaryArithmeticKind.Pow when binary.Type is PrimitiveType
+                    { BasicValueType: BasicValueType.Float64 } => "System.Math.Pow",
+                BinaryArithmeticKind.Pow => "System.MathF.Pow",
                 _ => null
             };
             if (scalarMethod is not null)
@@ -319,6 +322,7 @@ sealed class CPUExpressionEmitter(
             BinaryArithmeticKind.Shr => "ShiftRight",
             BinaryArithmeticKind.Max => "Max",
             BinaryArithmeticKind.Min => "Min",
+            BinaryArithmeticKind.Pow => "Pow",
             _ => throw new System.NotSupportedException(
                 $"Binary op {binary.Kind} not supported")
         };
@@ -479,6 +483,21 @@ sealed class CPUExpressionEmitter(
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var elemType = (unary.Type is PrimitiveType pt)
             ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
+
+        // Reciprocal has no CPUMathIntrinsics helper — emit 1.0/x via
+        // a broadcasted numerator and vectorized divide. Float division
+        // can't throw, so masked-out lanes need no divisor guard.
+        if (unary.Kind == UnaryArithmeticKind.Rcp)
+        {
+            var bcast = GetBroadcastName(unary);
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
+                $"{bcast}, ({elemType})1);");
+            context.WriteLine(
+                $"CPUMathIntrinsics.Divide<{elemType}>(" +
+                    $"{result}, {bcast}, {operand});");
+            return;
+        }
 
         string? method = unary.Kind switch
         {

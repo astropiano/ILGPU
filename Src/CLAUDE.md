@@ -203,6 +203,10 @@ On Apple Silicon, enable Rosetta in Docker Desktop (`Settings → General`) for 
 
 **Hand-patching AOT output (`obj/.../ilgpu/generated/*.cs`) is silently overwritten** — the consumer-side `ILGPUKernelCompile` target (see `build/ILGPU.Kernels.targets`) regenerates all generated sources whenever its `@(Compile)` inputs are newer than `manifest.txt`, wiping any manual patch before the compile. To iterate on generated code in a downstream project: patch the file, `touch obj/<config>/net10.0/ilgpu/manifest.txt` so the AOT step skips, then build. Always verify the output assembly's mtime is newer than the patch before trusting a run — a sub-second "successful" build may have skipped everything.
 
+**`ILGPUKernelCompile` up-to-date check ignores tool + backend changes** — bumping the ILGPUC package or switching `$(ILGPUBackend)` does NOT regenerate `generated/*.cs` (Inputs are `@(Compile)` sources only). Delete `manifest.txt` + `generated/`, touch a real source file, and rebuild to force regen after either change.
+
+**CPU `accelerator.WarpSize` must equal the compiled `--simd-width` (default 8)** — `CPUDevice.Default` reports 8 (NOT `Vector<int>.Count` = 4 on ARM64). Host-side launch-extent math like `rows * accelerator.WarpSize` is only correct when the two agree; kernels compiled `--simd-width N` need `CPUDevice.Emulated(N)`. A mismatched launch silently under/over-covers warps — wrong results or OOB, no error.
+
 
 **`InlineList<T>` is a struct** (`ILGPU/Util/InlineList.cs`) — never mark as `readonly` field if you mutate it. `readonly` causes defensive copies and silent data loss.
 

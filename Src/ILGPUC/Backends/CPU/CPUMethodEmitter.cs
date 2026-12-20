@@ -1076,7 +1076,51 @@ sealed class CPUMethodEmitter(
         }
         else
         {
-            context.WriteLine($"{varName} = {source};");
+            EmitPhiArgAssignment(
+                varName, analysis.IsScalar(phi), arg, analysis,
+                exprEmitter, expressionEmitter);
+        }
+    }
+
+    /// <summary>
+    /// Emits a phi/copy assignment <c>dst = src</c>. When the source is a
+    /// pooled vector value the assignment must copy the buffer contents —
+    /// a reference assignment would alias the two pool slots, so in-place
+    /// mutation of one buffer would silently corrupt the other.
+    /// </summary>
+    private void EmitPhiArgAssignment(
+        string dst,
+        bool dstIsScalar,
+        Value arg,
+        VectorizationAnalysis analysis,
+        ExpressionEmitter exprEmitter,
+        CPUExpressionEmitter expressionEmitter)
+    {
+        // Non-scalar op without its own variable — emit it into dst.
+        if (!dstIsScalar
+            && arg is not PrimitiveValue and not PhiValue
+            && arg is Value<Method> methodArg
+            && !context.NeedsVariable(arg)
+            && !analysis.IsScalar(arg))
+        {
+            context.SetValueName(arg, dst);
+            EmitValue(methodArg, analysis, expressionEmitter);
+            return;
+        }
+
+        string src = arg is PrimitiveValue || !context.NeedsVariable(arg)
+            ? exprEmitter.EmitExpression(arg)
+            : context.GetValueName(arg);
+
+        if (!analysis.IsScalar(arg) && context.NeedsVariable(arg))
+        {
+            context.WriteLine(dstIsScalar
+                ? $"{dst} = {src}[0];"
+                : $"System.Array.Copy({src}, {dst}, SIMDWidth);");
+        }
+        else
+        {
+            context.WriteLine($"{dst} = {src};");
         }
     }
 
@@ -1505,7 +1549,9 @@ sealed class CPUMethodEmitter(
             }
             else
             {
-                context.WriteLine($"{phiVar} = {initVal};");
+                EmitPhiArgAssignment(
+                    phiVar, analysis.IsScalar(phi), preHeader, analysis,
+                    wExprEmitter, expressionEmitter);
             }
             _handledMergePhis.Add(phi);
         }
@@ -1631,7 +1677,9 @@ sealed class CPUMethodEmitter(
             }
             else
             {
-                context.WriteLine($"{phiVar} = {initVal};");
+                EmitPhiArgAssignment(
+                    phiVar, analysis.IsScalar(phi), preHeader, analysis,
+                    exprEmitter, expressionEmitter);
             }
             _handledMergePhis.Add(phi);
         }
@@ -1649,7 +1697,10 @@ sealed class CPUMethodEmitter(
         }
         else
         {
-            context.WriteLine($"{varName} = {initial};");
+            EmitPhiArgAssignment(
+                varName, analysis.IsScalar(inductionVar.Phi),
+                inductionVar.InitialValue, analysis, exprEmitter,
+                expressionEmitter);
         }
 
         // Identify the header block — its values compute the loop condition.
@@ -1786,12 +1837,15 @@ sealed class CPUMethodEmitter(
         var am = CPUExpressionEmitter.ActiveMaskName;
 
         // Pre-loop phi initialization
+        var typeEmitter = new TypeEmitter(context);
+        var exprEmitter = new ExpressionEmitter(context, typeEmitter);
         var loopPhis = GetLoopNonInductionPhis(doWhileLoop);
         foreach (var (phi, preHeader, _) in loopPhis)
         {
             var phiVar = context.GetValueName(phi);
-            var initVal = context.GetValueName(preHeader);
-            context.WriteLine($"{phiVar} = {initVal};");
+            EmitPhiArgAssignment(
+                phiVar, analysis.IsScalar(phi), preHeader, analysis,
+                exprEmitter, expressionEmitter);
             _handledMergePhis.Add(phi);
         }
 
@@ -2347,7 +2401,9 @@ sealed class CPUMethodEmitter(
                 }
                 else
                 {
-                    context.WriteLine($"{phiVar} = {source};");
+                    EmitPhiArgAssignment(
+                        phiVar, analysis.IsScalar(phi), arg, analysis,
+                        exprEmitter, expressionEmitter);
                 }
 
                 _handledMergePhis.Add(phi);
@@ -2482,7 +2538,8 @@ sealed class CPUMethodEmitter(
 
         // Initialize phis with external sources
         foreach (var block in region.Blocks)
-            EmitRegionExternalPhiInitsCPU(block, region);
+            EmitRegionExternalPhiInitsCPU(
+                block, region, analysis, expressionEmitter);
 
         // Per-lane state tensor
         context.WriteLine(
@@ -2706,8 +2763,12 @@ sealed class CPUMethodEmitter(
     /// </summary>
     private void EmitRegionExternalPhiInitsCPU(
         BasicBlock block,
-        UnstructuredRegion region)
+        UnstructuredRegion region,
+        VectorizationAnalysis analysis,
+        CPUExpressionEmitter expressionEmitter)
     {
+        var typeEmitter = new TypeEmitter(context);
+        var exprEmitter = new ExpressionEmitter(context, typeEmitter);
         foreach (var value in block.Values)
         {
             if (value is not PhiValue phi) continue;
@@ -2718,8 +2779,9 @@ sealed class CPUMethodEmitter(
                     continue;
 
                 var phiVar = context.GetValueName(phi);
-                var incoming = context.GetValueName(phi.Arguments[i]);
-                context.WriteLine($"{phiVar} = {incoming};");
+                EmitPhiArgAssignment(
+                    phiVar, analysis.IsScalar(phi), phi.Arguments[i],
+                    analysis, exprEmitter, expressionEmitter);
             }
         }
     }

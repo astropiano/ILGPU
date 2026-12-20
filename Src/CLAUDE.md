@@ -201,6 +201,8 @@ On Apple Silicon, enable Rosetta in Docker Desktop (`Settings → General`) for 
 
 **Always pass `--blame-hang-timeout 360s` when running tests** — compiler tests can produce infinite loops (e.g. in optimization passes), which will hang the test runner indefinitely. This flag kills and reports the offending test after 6 minutes. Never run `dotnet test` without it.
 
+**Hand-patching AOT output (`obj/.../ilgpu/generated/*.cs`) is silently overwritten** — the consumer-side `ILGPUKernelCompile` target (see `build/ILGPU.Kernels.targets`) regenerates all generated sources whenever its `@(Compile)` inputs are newer than `manifest.txt`, wiping any manual patch before the compile. To iterate on generated code in a downstream project: patch the file, `touch obj/<config>/net10.0/ilgpu/manifest.txt` so the AOT step skips, then build. Always verify the output assembly's mtime is newer than the patch before trusting a run — a sub-second "successful" build may have skipped everything.
+
 
 **`InlineList<T>` is a struct** (`ILGPU/Util/InlineList.cs`) — never mark as `readonly` field if you mutate it. `readonly` causes defensive copies and silent data loss.
 

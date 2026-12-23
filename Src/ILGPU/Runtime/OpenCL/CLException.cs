@@ -33,7 +33,7 @@ public sealed class CLException : AcceleratorException
     /// </summary>
     /// <param name="errorCode">The OpenCL runtime error.</param>
     public CLException(CLError errorCode)
-        : base()
+        : base("OpenCL error: " + errorCode)
     {
         Error = errorCode;
     }

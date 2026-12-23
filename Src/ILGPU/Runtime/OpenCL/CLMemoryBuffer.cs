@@ -83,7 +83,10 @@ public sealed class CLMemoryBuffer : MemoryBuffer
         var source = sourceView.Buffer;
         var target = targetView.Buffer;
 
-        if (sourceType == AcceleratorType.CPU &&
+        // Host-side views report CPU or None (raw views without an
+        // associated accelerator) — same convention as CPUCopyTo/From.
+        if ((sourceType == AcceleratorType.CPU ||
+            sourceType == AcceleratorType.None) &&
             targetType == AcceleratorType.OpenCL)
         {
             // Copy from CPU to GPU
@@ -102,6 +105,7 @@ public sealed class CLMemoryBuffer : MemoryBuffer
             switch (targetType)
             {
                 case AcceleratorType.CPU:
+                case AcceleratorType.None:
                     // Copy from GPU to CPU
                     CLException.ThrowIfFailed(
                         CurrentAPI.ReadBuffer(

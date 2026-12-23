@@ -259,6 +259,11 @@ public enum CLBufferFlags : long
     CL_MEM_KERNEL_READ_AND_WRITE = 1 << 12,
 }
 
+public enum CLBufferCreateType : int
+{
+    CL_BUFFER_CREATE_TYPE_REGION = 0x1220,
+}
+
 public enum CLKernelWorkGroupInfoType : int
 {
     CL_KERNEL_WORK_GROUP_SIZE = 0x11B0,

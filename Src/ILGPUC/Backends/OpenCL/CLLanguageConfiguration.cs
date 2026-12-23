@@ -12,6 +12,7 @@
 
 // disable: max_line_length
 using ILGPUC.IR;
+using ILGPUC.IR.ModuleValues;
 using System.Collections.Generic;
 
 namespace ILGPUC.Backends.OpenCL;
@@ -142,6 +143,64 @@ sealed class CLLanguageConfiguration(CLVendor vendor = CLVendor.Intel) : Languag
 
     /// <inheritdoc/>
     public override string KernelAttribute => "__kernel";
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The thread index is computed from <c>get_global_id</c> builtins
+    /// inside the kernel body, not passed as a kernel argument — the
+    /// generated launcher marshals no slot for it, so emitting it as a
+    /// parameter would shift the whole arg buffer.
+    /// </remarks>
+    public override bool SkipsIndexParameter => true;
+
+    /// <inheritdoc/>
+    public override string? EmitIndexComputation(
+        string typeName, string paramName, TypeValue indexType)
+    {
+        // KernelIndex (grouped launch) carries {long GridIndex, int GroupIndex}
+        // rather than a multi-dimensional thread index. Map the fields
+        // directly to get_group_id / get_local_id instead of deriving a
+        // global thread coordinate.
+        if (indexType is StructureType kernelIdx
+            && IsKernelIndexStructShape(kernelIdx))
+        {
+            var lines = new System.Text.StringBuilder();
+            lines.AppendLine($"  {typeName} {paramName};");
+            lines.AppendLine(
+                $"  {paramName}.Field0 = (long)get_group_id(0);");
+            lines.AppendLine(
+                $"  {paramName}.Field1 = (int)get_local_id(0);");
+            return lines.ToString().TrimEnd();
+        }
+
+        // For struct index types (Index2D/Index3D), compute each field from
+        // the corresponding dimension's global id
+        if (indexType is StructureType structType)
+        {
+            var lines = new System.Text.StringBuilder();
+            lines.AppendLine($"  {typeName} {paramName};");
+            for (int i = 0; i < structType.NumFields && i < 3; i++)
+                lines.AppendLine(
+                    $"  {paramName}.Field{i} = (int)get_global_id({i});");
+            return lines.ToString().TrimEnd();
+        }
+
+        // 1D: compute a linear index
+        return $"  {typeName} {paramName} = " +
+            $"({typeName})get_global_id(0);";
+    }
+
+    /// <summary>
+    /// Matches the flat field layout of <c>ILGPU.KernelIndex</c> —
+    /// <c>{i64 GridIndex, i32 GroupIndex}</c>.
+    /// </summary>
+    private static bool IsKernelIndexStructShape(StructureType st) =>
+        st.NumFields == 2
+        && !st.HasFlags(TypeFlags.PointerDependent | TypeFlags.ViewDependent)
+        && st.Fields[0] is PrimitiveType
+            { BasicValueType: BasicValueType.Int64 }
+        && st.Fields[1] is PrimitiveType
+            { BasicValueType: BasicValueType.Int32 };
 
     /// <inheritdoc/>
     public override IEnumerable<string> GetPragmas()

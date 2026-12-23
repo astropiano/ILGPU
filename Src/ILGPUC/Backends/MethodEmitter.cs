@@ -133,6 +133,21 @@ sealed class MethodEmitter(
             EmitParameter(param, isEntryPoint, ref bufferIndex);
         }
 
+        // Scalar-1D index kernels on GPU backends get a trailing extent
+        // argument: launch grids overshoot to whole blocks, and the kernel
+        // guards threads past the user extent (see EmitMethodBody).
+        if (skipsIndex
+            && context.LanguageConfig.RequiresBoundsCheckParameter
+            && method.NumParameters > 0
+            && method.Parameters[0].Type is PrimitiveType)
+        {
+            if (!first) context.Write(", ");
+            first = false;
+            context.Write(
+                context.LanguageConfig.BoundsCheckParameterTypeName
+                + " param_extent");
+        }
+
         // Append language-specific built-in parameters (Metal thread position, etc.)
         if (isEntryPoint)
         {
@@ -193,6 +208,15 @@ sealed class MethodEmitter(
                 typeName, paramName, indexParam.Type);
             if (computation != null)
                 context.WriteLine(computation);
+
+            // Launch grids round up to whole blocks — threads with an index
+            // past the user extent must exit before touching views.
+            if (indexParam.Type is PrimitiveType
+                && context.LanguageConfig.RequiresBoundsCheckParameter)
+            {
+                context.WriteLine(
+                    $"  if ({paramName} >= ({typeName})param_extent) return;");
+            }
         }
 
         // Emit function-scoped globals (e.g. Metal thread/threadgroup arrays).

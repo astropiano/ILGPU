@@ -113,6 +113,13 @@ abstract class PerArgumentLauncherEmitter : LauncherEmitter
             argIndex = EmitSingleArg(ctx, param, argIndex);
         }
 
+        // Trailing extent argument for scalar-1D kernels (bounds guard).
+        if (ctx.HasExtentParameter)
+        {
+            EmitPrimitiveArg(ctx, "userExtent", "long", argIndex);
+            argIndex++;
+        }
+
         EmitPostamble(ctx, argIndex);
     }
 

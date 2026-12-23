@@ -154,6 +154,12 @@ sealed class CLLanguageConfiguration(CLVendor vendor = CLVendor.Intel) : Languag
     public override bool SkipsIndexParameter => true;
 
     /// <inheritdoc/>
+    public override bool RequiresBoundsCheckParameter => true;
+
+    /// <inheritdoc/>
+    public override string BoundsCheckParameterTypeName => "long";
+
+    /// <inheritdoc/>
     public override string? EmitIndexComputation(
         string typeName, string paramName, TypeValue indexType)
     {

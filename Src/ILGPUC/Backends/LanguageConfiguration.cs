@@ -247,6 +247,31 @@ abstract class LanguageConfiguration
         null;
 
     /// <summary>
+    /// Whether kernel entry points need a trailing extent parameter plus an
+    /// in-body bounds check. GPU launches round the grid up to whole blocks
+    /// (<c>ceil(extent / groupSize) * groupSize</c> threads), so threads past
+    /// the user extent must exit early — generated kernels otherwise read and
+    /// write past the end of their views.
+    /// </summary>
+    /// <remarks>
+    /// When true, the entry-point signature gains a trailing
+    /// <c>param_extent</c> argument (typed per
+    /// <see cref="BoundsCheckParameterTypeName"/>) and scalar-1D index bodies
+    /// get a <c>if (index &gt;= extent) return;</c> guard right after the
+    /// index computation. The launcher marshals <c>userExtent</c> into the
+    /// slot.
+    /// </remarks>
+    public virtual bool RequiresBoundsCheckParameter => false;
+
+    /// <summary>
+    /// The target-language type name of the <c>param_extent</c> argument —
+    /// a signed 64-bit integer. CUDA needs <c>long long</c> (host <c>long</c>
+    /// is 32-bit under the Windows LLP64 model); OpenCL C uses <c>long</c>
+    /// (always 64-bit).
+    /// </summary>
+    public virtual string BoundsCheckParameterTypeName => "long long";
+
+    /// <summary>
     /// Returns true if struct literals should use C-style compound literal syntax:
     /// <c>(TypeName){ val0, val1, val2 }</c> instead of C# object initializer
     /// syntax: <c>new TypeName { Field0 = val0, ... }</c>.

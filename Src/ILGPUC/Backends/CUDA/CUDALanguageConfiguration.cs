@@ -110,6 +110,9 @@ class CudaLanguageConfiguration : LanguageConfiguration
     public override bool SkipsIndexParameter => true;
 
     /// <inheritdoc/>
+    public override bool RequiresBoundsCheckParameter => true;
+
+    /// <inheritdoc/>
     public override string? EmitIndexComputation(
         string typeName, string paramName, TypeValue indexType)
     {

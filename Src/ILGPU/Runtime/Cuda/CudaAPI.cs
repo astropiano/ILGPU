@@ -735,9 +735,25 @@ unsafe partial class CudaAPI
             args,
             kernelArgs);
 
+        if (SyncAfterLaunch)
+        {
+            var syncResult = cuStreamSynchronize(stream.StreamPtr);
+            if (result != CudaError.CUDA_SUCCESS ||
+                syncResult != CudaError.CUDA_SUCCESS)
+            {
+                Console.Error.WriteLine(
+                    $"CUDA LAUNCH FAULT kernel={kernel.CompiledKernel.KernelName} " +
+                    $"grid={config.GridSize} group={config.GroupSize} " +
+                    $"launch={result} sync={syncResult}");
+            }
+        }
+
         binding.Recover();
         return result;
     }
+
+    private static readonly bool SyncAfterLaunch =
+        Environment.GetEnvironmentVariable("ILGPU_CUDA_SYNC_LAUNCH") == "1";
 
     /// <summary>
     /// Launches the given kernel function.

@@ -22,6 +22,8 @@ sealed class OpenCLLauncherEmitter : PerArgumentLauncherEmitter
 
     public override string[] RequiredUsings => ["using ILGPU.Runtime.OpenCL;"];
 
+    public override bool RequiresBoundsCheckParameter => true;
+
     protected override void EmitPreamble(LauncherEmissionContext ctx)
     {
         _subBufferArgs.Clear();

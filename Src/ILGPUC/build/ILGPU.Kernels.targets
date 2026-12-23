@@ -108,17 +108,22 @@
       <_ILGPUCompilerServiceItem Include="$(ILGPUCompilerServices)" />
     </ItemGroup>
 
-    <!-- Write response file -->
+    <!-- Write response file. Path values are quoted: the CLI's response-file
+         tokenizer splits on whitespace, so unquoted paths containing spaces
+         (e.g. "C:\Program Files\dotnet\packs\..." reference packs on Windows)
+         would be split into broken tokens and silently dropped by the
+         File.Exists check — leaving the compilation without framework
+         references and the launch-site analysis finding nothing. -->
     <ItemGroup>
       <_ILGPURspLines Include="build" />
       <_ILGPURspLines Include="--compile-items" />
-      <_ILGPURspLines Include="%(Compile.FullPath)" />
+      <_ILGPURspLines Include="&quot;%(Compile.FullPath)&quot;" />
       <_ILGPURspLines Include="--references" />
-      <_ILGPURspLines Include="%(ReferencePath.FullPath)" />
+      <_ILGPURspLines Include="&quot;%(ReferencePath.FullPath)&quot;" />
       <_ILGPURspLines Include="--output-dir" />
-      <_ILGPURspLines Include="$(ILGPUOutputDir)" />
+      <_ILGPURspLines Include="&quot;$(ILGPUOutputDir)&quot;" />
       <_ILGPURspLines Include="--project-dir" />
-      <_ILGPURspLines Include="$(MSBuildProjectDirectory)" />
+      <_ILGPURspLines Include="&quot;$(MSBuildProjectDirectory)&quot;" />
       <_ILGPURspLines Include="-b" />
       <_ILGPURspLines Include="@(_ILGPUBackendItem)" />
       <_ILGPURspLines Include="--compile" Condition="'$(ILGPUCompile)' == 'true'" />

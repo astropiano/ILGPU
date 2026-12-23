@@ -493,12 +493,22 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
             BasicValueType.Int64 => primitive.Int64Value.ToString() + "L",
             BasicValueType.Float16 =>
                 IntrinsicEmitter.EmitHalfConstant(primitive.Float16Value.RawValue),
-            BasicValueType.Float32 => FormatFloat(primitive.Float32Value) + "f",
+            BasicValueType.Float32 => FormatFloat32(primitive.Float32Value),
             BasicValueType.Float64 => FormatFloat(primitive.Float64Value),
             _ => "0"
         };
         return new Emitted(text, Prec.Atom);
     }
+
+    /// <summary>
+    /// Formats a float32 constant with the f suffix — skipped for the
+    /// NAN/INFINITY special tokens, which are macros, not numerals
+    /// ("INFINITYf" would be an undefined identifier).
+    /// </summary>
+    private static string FormatFloat32(float value) =>
+        float.IsFinite(value)
+            ? value.ToString("F6", CultureInfo.InvariantCulture) + "f"
+            : FormatFloat(value);
 
     /// <summary>
     /// Formats a float constant, handling NaN and infinity special cases.
@@ -1064,7 +1074,9 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
             var sb = new StringBuilder();
             if (context.LanguageConfig.UsesCStyleStructLiterals)
             {
-                sb.Append($"({subTypeName}){{ ");
+                sb.Append(context.LanguageConfig.UsesCxxBraceStructLiterals
+                    ? $"{subTypeName}{{ "
+                    : $"({subTypeName}){{ ");
                 for (int i = 0; i < getField.FieldSpan.Span; i++)
                 {
                     if (i > 0) sb.Append(", ");
@@ -1144,7 +1156,10 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         if (context.LanguageConfig.UsesCStyleStructLiterals)
         {
             // C-style compound literal: (TypeName){ val0, val1, ... }
-            sb.Append($"({typeName}){{ ");
+            // C++ aggregate init (CUDA): TypeName{ val0, val1, ... }
+            sb.Append(context.LanguageConfig.UsesCxxBraceStructLiterals
+                ? $"{typeName}{{ "
+                : $"({typeName}){{ ");
             for (int i = 0; i < structure.Count; i++)
             {
                 if (i > 0)

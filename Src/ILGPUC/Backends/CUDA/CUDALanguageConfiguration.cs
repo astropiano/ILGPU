@@ -10,7 +10,9 @@
 // ---------------------------------------------------------------------------------------
 
 using ILGPUC.IR;
+using ILGPUC.IR.ModuleValues;
 using System.Collections.Generic;
+using System.Text;
 
 namespace ILGPUC.Backends.Cuda;
 
@@ -96,6 +98,72 @@ class CudaLanguageConfiguration : LanguageConfiguration
     public override bool UsesCStyleStructLiterals => true;
 
     /// <inheritdoc/>
+    public override bool UsesCxxBraceStructLiterals => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The thread index is computed from <c>blockIdx</c>/<c>blockDim</c>/
+    /// <c>threadIdx</c> builtins inside the kernel body, not passed as a
+    /// kernel argument — the generated launcher marshals no slot for it,
+    /// so emitting it as a parameter would shift the whole arg buffer.
+    /// </remarks>
+    public override bool SkipsIndexParameter => true;
+
+    /// <inheritdoc/>
+    public override string? EmitIndexComputation(
+        string typeName, string paramName, TypeValue indexType)
+    {
+        // KernelIndex (grouped launch) carries {long GridIndex, int GroupIndex}
+        // rather than a multi-dimensional thread index. Map the fields
+        // directly to blockIdx / threadIdx instead of deriving a global
+        // thread coordinate.
+        if (indexType is StructureType kernelIdx
+            && IsKernelIndexStructShape(kernelIdx))
+        {
+            var lines = new System.Text.StringBuilder();
+            lines.AppendLine($"  {typeName} {paramName};");
+            lines.AppendLine(
+                $"  {paramName}.Field0 = (long long)blockIdx.x;");
+            lines.AppendLine(
+                $"  {paramName}.Field1 = (int)threadIdx.x;");
+            return lines.ToString().TrimEnd();
+        }
+
+        // For struct index types (Index2D/Index3D), compute each field from
+        // the corresponding dimension's built-in thread attributes
+        if (indexType is StructureType structType)
+        {
+            string[] axes = ["x", "y", "z"];
+            var lines = new System.Text.StringBuilder();
+            lines.AppendLine($"  {typeName} {paramName};");
+            for (int i = 0; i < structType.NumFields && i < 3; i++)
+            {
+                var axis = axes[i];
+                lines.AppendLine($"  {paramName}.Field{i} = (int)(" +
+                    $"blockIdx.{axis} * blockDim.{axis} + " +
+                    $"threadIdx.{axis});");
+            }
+            return lines.ToString().TrimEnd();
+        }
+
+        // 1D: compute a linear index
+        return $"  {typeName} {paramName} = " +
+            $"({typeName})(blockIdx.x * blockDim.x + threadIdx.x);";
+    }
+
+    /// <summary>
+    /// Matches the flat field layout of <c>ILGPU.KernelIndex</c> —
+    /// <c>{i64 GridIndex, i32 GroupIndex}</c>.
+    /// </summary>
+    private static bool IsKernelIndexStructShape(StructureType st) =>
+        st.NumFields == 2
+        && !st.HasFlags(TypeFlags.PointerDependent | TypeFlags.ViewDependent)
+        && st.Fields[0] is PrimitiveType
+            { BasicValueType: BasicValueType.Int64 }
+        && st.Fields[1] is PrimitiveType
+            { BasicValueType: BasicValueType.Int32 };
+
+    /// <inheritdoc/>
     public override bool SupportsFeature(LanguageFeature feature) =>
         feature switch
         {
@@ -117,7 +185,12 @@ class CudaLanguageConfiguration : LanguageConfiguration
     }
 
     /// <inheritdoc/>
-    public override string KernelAttribute => "__global__";
+    /// <remarks>
+    /// The entry point needs <c>extern "C"</c> linkage so nvcc does not
+    /// C++-mangle the kernel symbol — the runtime looks it up by its
+    /// unmangled name via cuModuleGetFunction.
+    /// </remarks>
+    public override string KernelAttribute => "extern \"C\" __global__";
 
     /// <inheritdoc/>
     /// <remarks>

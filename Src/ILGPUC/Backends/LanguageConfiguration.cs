@@ -105,11 +105,22 @@ abstract class LanguageConfiguration
     public virtual IEnumerable<string> GetPragmas() => [];
 
     /// <summary>
+    /// Returns true if struct literals should use C++ aggregate brace-init
+    /// syntax <c>TypeName{ val0, val1 }</c> instead of the C compound-literal
+    /// syntax <c>(TypeName){ val0, val1 }</c>. nvcc's EDG frontend does not
+    /// support compound literals in device code; clang-based frontends
+    /// (Metal, OpenCL) accept them.
+    /// </summary>
+    public virtual bool UsesCxxBraceStructLiterals => false;
+
+    /// <summary>
     /// Formats a null literal for a given type name.
     /// Default: C-style <c>TypeNULL</c>. CPU override: <c>default</c>.
     /// </summary>
     public virtual string FormatNullLiteral(string typeName) =>
-        $"(({typeName}){{}})";  // Zero-initialized struct/value
+        UsesCxxBraceStructLiterals
+            ? $"({typeName}{{}})"
+            : $"(({typeName}){{}})";  // Zero-initialized struct/value
 
     /// <summary>
     /// Returns the field name used to access a view's length.
@@ -131,10 +142,12 @@ abstract class LanguageConfiguration
 
     /// <summary>
     /// Formats a default-initialized value for the given type name.
-    /// C/C++/Metal: <c>(TypeName){}</c>, C#: <c>default(TypeName)</c>.
+    /// C/C++/Metal: <c>(TypeName){}</c> or <c>TypeName{}</c>, C#: <c>default(TypeName)</c>.
     /// </summary>
     public virtual string FormatDefaultValue(string typeName) =>
-        $"(({typeName}){{}})";
+        UsesCxxBraceStructLiterals
+            ? $"{typeName}{{}}"
+            : $"(({typeName}){{}})";
 
     /// <summary>
     /// Returns true if a global variable with the given address space can be

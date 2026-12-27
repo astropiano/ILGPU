@@ -178,6 +178,22 @@ sealed partial class Program
         };
 
         /// <summary>
+        /// When <see langword="true"/>, deletes the <c>generated/</c> and
+        /// <c>rewritten/</c> subdirectories of <c>--output-dir</c> before
+        /// compiling, so stale artifacts from removed or renamed kernels
+        /// cannot linger. Can also be enabled via the
+        /// <c>ILGPU_BUILD_CLEAN</c> environment variable.
+        /// </summary>
+        readonly Option<bool> _cleanOption = new("--clean")
+        {
+            Description =
+                "Delete generated/ and rewritten/ under --output-dir before " +
+                "compiling (removes stale kernel artifacts; also enabled via " +
+                "the ILGPU_BUILD_CLEAN environment variable)",
+            DefaultValueFactory = static _ => false,
+        };
+
+        /// <summary>
         /// Shared compilation-properties options registered on this command.
         /// </summary>
         readonly CompilationPropertiesOptions _compilationPropertiesOptions;
@@ -215,6 +231,7 @@ sealed partial class Program
                 _dumpIRDirOption,
                 _printIROption,
                 _irFormatOption,
+                _cleanOption,
             };
 
             _compilationPropertiesOptions = new(command);
@@ -241,6 +258,22 @@ sealed partial class Program
             var references = parseResult.GetValue(_referencesOption) ?? [];
             var outputDir = parseResult.GetRequiredValue(_outputDirOption);
             var projectDir = parseResult.GetValue(_projectDirOption);
+
+            // Prune stale outputs when requested: artifacts from removed or
+            // renamed kernels are never deleted by the incremental writer,
+            // and orphaned generated files still participate in compilation.
+            var clean = parseResult.GetValue(_cleanOption)
+                || Environment.GetEnvironmentVariable("ILGPU_BUILD_CLEAN")
+                    is "1" or "true" or "TRUE";
+            if (clean)
+            {
+                foreach (var subDir in new[] { "generated", "rewritten" })
+                {
+                    var dir = Path.Combine(outputDir, subDir);
+                    if (Directory.Exists(dir))
+                        Directory.Delete(dir, recursive: true);
+                }
+            }
 
             if (compileItems.Length == 0)
             {

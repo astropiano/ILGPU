@@ -59,6 +59,17 @@ public sealed class MetalStream : AcceleratorStream
     private IntPtr _pendingEncoder;
 
     /// <summary>
+    /// Launches that hold <see cref="_pendingCommandBuffer"/> and have not
+    /// reached their commit call yet. A flush waits for all of them:
+    /// committing the buffer while a launch is still between
+    /// <see cref="CreateCommandBuffer"/> and <see cref="CommitCommandBuffer"/>
+    /// ends the shared encoder underneath it (silently dropping the kernel)
+    /// and lets the launch's own commit run against an already-committed
+    /// buffer (a Metal validation crash).
+    /// </summary>
+    private int _pendingInflight;
+
+    /// <summary>
     /// Lock for synchronization operations.
     /// </summary>
     private readonly object _syncLock = new();
@@ -138,6 +149,7 @@ public sealed class MetalStream : AcceleratorStream
                 _pendingCommandBuffer = MetalAPI.NewCommandBuffer(CommandQueue);
                 MetalAPI.Retain(_pendingCommandBuffer);
             }
+            _pendingInflight++;
             return _pendingCommandBuffer;
         }
     }
@@ -201,10 +213,18 @@ public sealed class MetalStream : AcceleratorStream
     {
         lock (_syncLock)
         {
-            // Inside a batch the shared buffer stays open — the outermost
-            // EndBatch or the next sync point commits it.
-            if (_batchDepth > 0 && commandBuffer == _pendingCommandBuffer)
+            // A buffer handed out as the pending batch buffer is never
+            // committed by its holder: the batch end or the next sync point
+            // commits it. The holder only reports it is done encoding so a
+            // waiting flush can proceed. This check must not require
+            // _batchDepth > 0 — a straggler can arrive while the flush that
+            // ended the batch is still waiting for it.
+            if (commandBuffer == _pendingCommandBuffer)
+            {
+                _pendingInflight--;
+                System.Threading.Monitor.PulseAll(_syncLock);
                 return;
+            }
 
             // Release the previous tracked command buffer.
             if (_lastCommandBuffer != IntPtr.Zero)
@@ -213,9 +233,9 @@ public sealed class MetalStream : AcceleratorStream
             // Retain and track the new one before committing.
             MetalAPI.Retain(commandBuffer);
             _lastCommandBuffer = commandBuffer;
+            CommitSequence++;
         }
 
-        CommitSequence++;
         MetalAPI.Commit(commandBuffer);
     }
 
@@ -227,8 +247,10 @@ public sealed class MetalStream : AcceleratorStream
     {
         lock (_syncLock)
         {
-            if (_batchDepth > 0 && commandBuffer == _pendingCommandBuffer)
+            if (commandBuffer == _pendingCommandBuffer)
             {
+                _pendingInflight--;
+                System.Threading.Monitor.PulseAll(_syncLock);
                 FlushPending_Locked(waitForCompletion: true);
                 return;
             }
@@ -268,6 +290,14 @@ public sealed class MetalStream : AcceleratorStream
     /// </summary>
     private void FlushPending_Locked(bool waitForCompletion)
     {
+        // Wait for launches that grabbed the pending buffer but have not
+        // reached their commit call yet — committing now would end the
+        // shared encoder underneath them and double-commit the buffer when
+        // they finish. Monitor.Wait releases _syncLock while waiting, so a
+        // straggler's CommitCommandBuffer can still decrement.
+        while (_pendingInflight > 0)
+            System.Threading.Monitor.Wait(_syncLock);
+
         if (_pendingEncoder != IntPtr.Zero)
         {
             MetalAPI.EndEncoding(_pendingEncoder);

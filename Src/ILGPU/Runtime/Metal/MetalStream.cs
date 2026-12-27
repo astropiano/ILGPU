@@ -258,6 +258,7 @@ public sealed class MetalStream : AcceleratorStream
             CommitSequence++;
             MetalAPI.Commit(commandBuffer);
             MetalAPI.WaitUntilCompleted(commandBuffer);
+            LogGpuTime(commandBuffer);
 
             // The last tracked buffer is no longer needed since we just
             // synchronized past it.
@@ -278,10 +279,21 @@ public sealed class MetalStream : AcceleratorStream
             if (_lastCommandBuffer != IntPtr.Zero)
             {
                 MetalAPI.WaitUntilCompleted(_lastCommandBuffer);
+                LogGpuTime(_lastCommandBuffer);
                 MetalAPI.Release(_lastCommandBuffer);
                 _lastCommandBuffer = IntPtr.Zero;
             }
         }
+    }
+
+    private static readonly bool _gpuTimeProbe =
+        Environment.GetEnvironmentVariable("AXN_GPU_TIME") == "1";
+
+    private static void LogGpuTime(IntPtr commandBuffer)
+    {
+        if (_gpuTimeProbe)
+            Console.Error.WriteLine(
+                $"AXN_GPU_TIME ms={MetalAPI.GpuTimeSeconds(commandBuffer) * 1000.0:F3}");
     }
 
     /// <summary>
@@ -311,6 +323,7 @@ public sealed class MetalStream : AcceleratorStream
         if (waitForCompletion)
         {
             MetalAPI.WaitUntilCompleted(_pendingCommandBuffer);
+            LogGpuTime(_pendingCommandBuffer);
             MetalAPI.Release(_pendingCommandBuffer);
         }
         else

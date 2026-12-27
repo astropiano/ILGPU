@@ -221,6 +221,12 @@ public static unsafe partial class MetalAPI
     internal static partial void ObjcMsgSendVoid(
         IntPtr receiver, IntPtr selector);
 
+    // double return, no args (CFTimeInterval properties; plain
+    // objc_msgSend is correct for floating-point returns on arm64)
+    [LibraryImport(ObjCLib, EntryPoint = "objc_msgSend")]
+    internal static partial double ObjcMsgSendDouble(
+        IntPtr receiver, IntPtr selector);
+
     // void return, 1 IntPtr arg
     [LibraryImport(ObjCLib, EntryPoint = "objc_msgSend")]
     internal static partial void ObjcMsgSendVoid(
@@ -278,6 +284,10 @@ public static unsafe partial class MetalAPI
         SelRegisterName("commit");
     private static readonly IntPtr SelWaitUntilCompleted =
         SelRegisterName("waitUntilCompleted");
+    private static readonly IntPtr SelGPUStartTime =
+        SelRegisterName("GPUStartTime");
+    private static readonly IntPtr SelGPUEndTime =
+        SelRegisterName("GPUEndTime");
     private static readonly IntPtr SelNewLibraryWithSource =
         SelRegisterName("newLibraryWithSource:options:error:");
     private static readonly IntPtr SelNewLibraryWithURL =
@@ -821,6 +831,15 @@ public static unsafe partial class MetalAPI
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void WaitUntilCompleted(IntPtr commandBuffer) =>
         ObjcMsgSendVoid(commandBuffer, SelWaitUntilCompleted);
+
+    /// <summary>MTLCommandBuffer GPU execution window in seconds
+    /// (GPUEndTime - GPUStartTime); -1 when the buffer has not run.</summary>
+    public static double GpuTimeSeconds(IntPtr commandBuffer)
+    {
+        var end = ObjcMsgSendDouble(commandBuffer, SelGPUEndTime);
+        var start = ObjcMsgSendDouble(commandBuffer, SelGPUStartTime);
+        return end > start ? end - start : -1.0;
+    }
 
     #endregion
 }

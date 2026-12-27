@@ -176,9 +176,15 @@ sealed class CPUMethodEmitter(
             context.WriteLine();
         }
 
-        // Add kernel attribute for entry point
+        // Add kernel attribute for entry point — plus AggressiveOptimization
+        // so the body JITs at full tier; Launch already carries it and the
+        // entry point does all the actual work.
         if (isEntryPoint)
+        {
+            context.WriteLine(
+                "[MethodImpl(MethodImplOptions.AggressiveOptimization)]");
             context.Write(context.LanguageConfig.KernelAttribute + " ");
+        }
 
         // Emit method signature (uses original parameter names)
         EmitMethodSignature(method, analysis);

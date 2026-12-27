@@ -69,6 +69,7 @@ static class RoslynCompiler
             "System.Linq.dll",
             "System.Threading.dll",
             "System.Threading.Thread.dll",
+            "System.Threading.Tasks.Parallel.dll",
             "System.Numerics.Vectors.dll",
             "System.Memory.dll",
             "netstandard.dll",

@@ -105,11 +105,22 @@ abstract class LanguageConfiguration
     public virtual IEnumerable<string> GetPragmas() => [];
 
     /// <summary>
+    /// Returns true if struct literals should use C++ aggregate brace-init
+    /// syntax <c>TypeName{ val0, val1 }</c> instead of the C compound-literal
+    /// syntax <c>(TypeName){ val0, val1 }</c>. nvcc's EDG frontend does not
+    /// support compound literals in device code; clang-based frontends
+    /// (Metal, OpenCL) accept them.
+    /// </summary>
+    public virtual bool UsesCxxBraceStructLiterals => false;
+
+    /// <summary>
     /// Formats a null literal for a given type name.
     /// Default: C-style <c>TypeNULL</c>. CPU override: <c>default</c>.
     /// </summary>
     public virtual string FormatNullLiteral(string typeName) =>
-        $"(({typeName}){{}})";  // Zero-initialized struct/value
+        UsesCxxBraceStructLiterals
+            ? $"({typeName}{{}})"
+            : $"(({typeName}){{}})";  // Zero-initialized struct/value
 
     /// <summary>
     /// Returns the field name used to access a view's length.
@@ -131,10 +142,12 @@ abstract class LanguageConfiguration
 
     /// <summary>
     /// Formats a default-initialized value for the given type name.
-    /// C/C++/Metal: <c>(TypeName){}</c>, C#: <c>default(TypeName)</c>.
+    /// C/C++/Metal: <c>(TypeName){}</c> or <c>TypeName{}</c>, C#: <c>default(TypeName)</c>.
     /// </summary>
     public virtual string FormatDefaultValue(string typeName) =>
-        $"(({typeName}){{}})";
+        UsesCxxBraceStructLiterals
+            ? $"{typeName}{{}}"
+            : $"(({typeName}){{}})";
 
     /// <summary>
     /// Formats a float constant, handling NaN and infinity special cases.
@@ -256,6 +269,31 @@ abstract class LanguageConfiguration
     public virtual string? EmitIndexComputation(
         string typeName, string paramName, TypeValue indexType) =>
         null;
+
+    /// <summary>
+    /// Whether kernel entry points need a trailing extent parameter plus an
+    /// in-body bounds check. GPU launches round the grid up to whole blocks
+    /// (<c>ceil(extent / groupSize) * groupSize</c> threads), so threads past
+    /// the user extent must exit early — generated kernels otherwise read and
+    /// write past the end of their views.
+    /// </summary>
+    /// <remarks>
+    /// When true, the entry-point signature gains a trailing
+    /// <c>param_extent</c> argument (typed per
+    /// <see cref="BoundsCheckParameterTypeName"/>) and scalar-1D index bodies
+    /// get a <c>if (index &gt;= extent) return;</c> guard right after the
+    /// index computation. The launcher marshals <c>userExtent</c> into the
+    /// slot.
+    /// </remarks>
+    public virtual bool RequiresBoundsCheckParameter => false;
+
+    /// <summary>
+    /// The target-language type name of the <c>param_extent</c> argument —
+    /// a signed 64-bit integer. CUDA needs <c>long long</c> (host <c>long</c>
+    /// is 32-bit under the Windows LLP64 model); OpenCL C uses <c>long</c>
+    /// (always 64-bit).
+    /// </summary>
+    public virtual string BoundsCheckParameterTypeName => "long long";
 
     /// <summary>
     /// Returns true if struct literals should use C-style compound literal syntax:

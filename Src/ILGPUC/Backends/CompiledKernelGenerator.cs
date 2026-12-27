@@ -644,6 +644,18 @@ sealed class CompiledKernelGenerator : DisposeBase
     /// <summary>
     /// Emits the flat KernelArgs struct used by FlatStructLauncherEmitter backends.
     /// </summary>
+    /// <summary>
+    /// Whether the entry point carries a trailing <c>param_extent</c>
+    /// argument marshaling <c>userExtent</c>: scalar-1D index kernels on
+    /// backends whose launch grids overshoot to whole blocks guard threads
+    /// past the user extent (see
+    /// <see cref="LanguageConfiguration.RequiresBoundsCheckParameter"/>).
+    /// </summary>
+    private bool NeedsExtentParameter =>
+        _launcherEmitter.RequiresBoundsCheckParameter
+        && _indexDimOverride != 0
+        && _module.EntryPoint?.Parameters[0].Type is PrimitiveType;
+
     private void EmitKernelArgsStruct(List<ParameterInfo> parameters)
     {
         WriteLine("[StructLayout(LayoutKind.Sequential)]");
@@ -654,6 +666,9 @@ sealed class CompiledKernelGenerator : DisposeBase
         {
             WriteLine($"public {param.MarshaledTypeName} {param.Name};");
         }
+
+        if (NeedsExtentParameter)
+            WriteLine("public long param_extent;");
 
         CloseScope();
         WriteLine();
@@ -834,6 +849,9 @@ sealed class CompiledKernelGenerator : DisposeBase
             }
         }
 
+        if (NeedsExtentParameter)
+            WriteLine("args.param_extent = userExtent;");
+
         WriteLine();
     }
 
@@ -943,6 +961,7 @@ sealed class CompiledKernelGenerator : DisposeBase
             SimdWidth = _simdWidth,
             BufferPool = _compiled.BufferPool,
             ActiveEmbedMode = _effectiveEmbedMode,
+            HasExtentParameter = NeedsExtentParameter,
         };
 
     #endregion

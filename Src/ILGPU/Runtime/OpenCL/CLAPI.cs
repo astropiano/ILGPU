@@ -907,6 +907,30 @@ unsafe partial class CLAPI
     }
 
     /// <summary>
+    /// Creates a sub buffer covering a byte region of an existing buffer.
+    /// </summary>
+    /// <param name="buffer">The parent buffer.</param>
+    /// <param name="origin">The byte offset of the region.</param>
+    /// <param name="size">The size of the region in bytes.</param>
+    /// <param name="subBuffer">The resulting sub buffer.</param>
+    /// <returns>The error code.</returns>
+    public unsafe CLError CreateSubBuffer(
+        IntPtr buffer,
+        IntPtr origin,
+        IntPtr size,
+        out IntPtr subBuffer)
+    {
+        var region = stackalloc IntPtr[2] { origin, size };
+        subBuffer = clCreateSubBuffer(
+            buffer,
+            CLBufferFlags.CL_MEM_READ_WRITE,
+            CLBufferCreateType.CL_BUFFER_CREATE_TYPE_REGION,
+            region,
+            out CLError errorStatus);
+        return errorStatus;
+    }
+
+    /// <summary>
     /// Releases the given buffer.
     /// </summary>
     /// <param name="buffer">The buffer.</param>

@@ -228,28 +228,40 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
 
     #region Bit-Reinterpret Casts
 
-    // The CPU backend handles FloatAsIntCast / IntAsFloatCast via
-    // CPUExpressionEmitter.EmitFloatAsIntCast / EmitIntAsFloatCast and never
-    // routes through the shared ExpressionEmitter dispatch, so these are
-    // unreachable. Kept abstract-conforming with a clear failure mode.
+    // CPUExpressionEmitter.EmitFloatAsIntCast / EmitIntAsFloatCast handle
+    // these as statements for materialized values, but single-use scalar
+    // casts are inlined by consumers through the shared ExpressionEmitter
+    // dispatch — this path provides the scalar inline form.
 
     /// <inheritdoc/>
     public override string EmitFloatAsInt(
         string arg,
         BasicValueType sourceType,
         BasicValueType targetType) =>
-        throw new NotSupportedException(
-            "CPU backend uses CPUExpressionEmitter.EmitFloatAsIntCast directly; " +
-            "this path should not be reached.");
+        sourceType switch
+        {
+            BasicValueType.Float16 =>
+                $"BitConverter.HalfToInt16Bits((Half)({arg}))",
+            BasicValueType.Float32 => $"BitConverter.SingleToInt32Bits({arg})",
+            BasicValueType.Float64 => $"BitConverter.DoubleToInt64Bits({arg})",
+            _ => throw new NotSupportedException(
+                $"FloatAsIntCast from {sourceType} not supported on CPU"),
+        };
 
     /// <inheritdoc/>
     public override string EmitIntAsFloat(
         string arg,
         BasicValueType sourceType,
         BasicValueType targetType) =>
-        throw new NotSupportedException(
-            "CPU backend uses CPUExpressionEmitter.EmitIntAsFloatCast directly; " +
-            "this path should not be reached.");
+        targetType switch
+        {
+            BasicValueType.Float16 =>
+                $"(Half)BitConverter.Int16BitsToHalf((short)({arg}))",
+            BasicValueType.Float32 => $"BitConverter.Int32BitsToSingle({arg})",
+            BasicValueType.Float64 => $"BitConverter.Int64BitsToDouble({arg})",
+            _ => throw new NotSupportedException(
+                $"IntAsFloatCast to {targetType} not supported on CPU"),
+        };
 
     #endregion
 

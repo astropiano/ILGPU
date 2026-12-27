@@ -87,6 +87,15 @@ sealed class VectorizationAnalysis
             // is uniform across all SIMD lanes. This makes SubView length
             // computations (viewLength - offset) propagate as scalar.
             ViewPropertyValue => true,
+            // A sub-view of a scalar view with scalar bounds is scalar —
+            // the same sub-range for every lane.
+            SubView subView => IsScalar(subView.Source)
+                && IsScalar(subView.Offset)
+                && IsScalar(subView.Length),
+            // A new view over a scalar pointer with a scalar length is
+            // scalar — all lanes share the same view.
+            NewView newView => IsScalar(newView.Pointer)
+                && IsScalar(newView.Length),
             _ => false
         };
     }

@@ -1432,6 +1432,29 @@ sealed class CPUMethodEmitter(
             return;
         }
 
+        // Vectorized SubView: construct the sub-view per lane. Scalar
+        // operands emit once as expressions; vectorized operands index.
+        if (value is SubView vsv && !analysis.IsScalar(vsv))
+        {
+            var vExprEmitter =
+                new ExpressionEmitter(context, new TypeEmitter(context));
+            string LaneOperand(Value operand) =>
+                analysis.IsScalar(operand)
+                    ? vExprEmitter.EmitExpression(operand)
+                    : $"{context.GetValueName(operand)}[_si]";
+            var srcOperand = LaneOperand(vsv.Source);
+            var offOperand = LaneOperand(vsv.Offset);
+            var lenOperand = LaneOperand(vsv.Length);
+            context.WriteLine(
+                "for (int _si = 0; _si < SIMDWidth; _si++)");
+            context.OpenScope();
+            context.WriteLine(
+                $"{varName}[_si] = {srcOperand}.SubView(" +
+                $"{offOperand}, {lenOperand});");
+            context.CloseScope();
+            return;
+        }
+
         // Use the shared expression infrastructure for scalar pure values
         var typeEmitter = new TypeEmitter(context);
         var exprEmitter = new ExpressionEmitter(context, typeEmitter);

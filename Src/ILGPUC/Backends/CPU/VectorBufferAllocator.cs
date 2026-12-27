@@ -46,6 +46,10 @@ sealed record BufferPoolMetadata(
 /// </summary>
 sealed class VectorBufferAllocator
 {
+    private static readonly bool DebugPool =
+        !string.IsNullOrEmpty(
+            System.Environment.GetEnvironmentVariable("ILGPU_DEBUG_POOL"));
+
     private readonly Method _method;
     private readonly CodePlacement _codePlacement;
     private readonly VectorizationAnalysis _analysis;
@@ -71,6 +75,9 @@ sealed class VectorBufferAllocator
     /// </summary>
     public BufferPoolMetadata Allocate()
     {
+        if (DebugPool)
+            System.Console.Error.WriteLine($"Pool: {_method.Name}");
+
         // Step 1: Build a linear position map for all values
         var positionMap = BuildPositionMap();
 
@@ -135,6 +142,14 @@ sealed class VectorBufferAllocator
         for (int li = 0; li < loops.Count; li++)
         {
             var loop = loops[li];
+            if (DebugPool)
+            {
+                var names = new System.Text.StringBuilder();
+                foreach (var member in loop.AllMembers)
+                    names.Append(member.Name).Append(", ");
+                System.Console.Error.WriteLine(
+                    $"  loop {li}: {loop.AllMembers.Count} members [{names}]");
+            }
             int loopEnd = 0;
             foreach (var member in loop.AllMembers)
             {
@@ -173,7 +188,8 @@ sealed class VectorBufferAllocator
 
                 int defPos = positionMap[value];
                 int lastUse = ComputeLastUse(
-                    value, positionMap, defPos, maxPosition, loopLastPos);
+                    value, positionMap, blockMap,
+                    defPos, maxPosition, loopLastPos);
 
                 // For loop-carried phi values (multi-argument phis): extend
                 // both start and end to cover the entire method. The
@@ -334,11 +350,15 @@ sealed class VectorBufferAllocator
     private static int ComputeLastUse(
         Value value,
         Dictionary<Value, int> positionMap,
+        Dictionary<Value, BasicBlock> blockMap,
         int defPos,
         int maxPosition,
         Dictionary<BasicBlock, int> loopLastPos)
     {
         int lastUse = defPos;
+
+        if (DebugPool)
+            System.Console.Error.WriteLine($"    value {value}");
 
         foreach (var use in value.Uses)
         {
@@ -438,9 +458,21 @@ sealed class VectorBufferAllocator
         // spans more than one block.
         foreach (var use in value.Uses)
         {
-            // Find the block containing the use by walking
-            // transitive users until we find a BasicBlockValue.
-            BasicBlock? useBlock = FindUseBlock(use.Target, 4);
+            // Find the block containing the use: positioned values know
+            // their placed block directly; unpositioned pure values are
+            // followed transitively until a positioned or basic-block
+            // value is found (bounded depth guards phi back-edge cycles).
+            BasicBlock? useBlock =
+                blockMap.TryGetValue(use.Target, out var placedBlock)
+                    ? placedBlock
+                    : FindUseBlock(use.Target, blockMap, 6);
+
+            if (DebugPool)
+                System.Console.Error.WriteLine(
+                    $"    use {use.Target} block={(useBlock?.Name ?? "null")} " +
+                    $"loopEnd={(useBlock != null && loopLastPos.TryGetValue(useBlock, out var le) ? le.ToString() : "miss")} " +
+                    $"pos={(positionMap.TryGetValue(use.Target, out var pp) ? pp : -1)}");
+
             if (useBlock is null) continue;
 
             if (loopLastPos.TryGetValue(useBlock, out int loopEnd)
@@ -491,13 +523,17 @@ sealed class VectorBufferAllocator
     /// <summary>
     /// Walks transitive users to find the BasicBlock containing a value.
     /// </summary>
-    private static BasicBlock? FindUseBlock(Value value, int depth)
+    private static BasicBlock? FindUseBlock(
+        Value value,
+        Dictionary<Value, BasicBlock> blockMap,
+        int depth)
     {
         if (depth <= 0) return null;
+        if (blockMap.TryGetValue(value, out var placed)) return placed;
         if (value is BasicBlockValue bbv) return bbv.BasicBlock;
         foreach (var u in value.Uses)
         {
-            var block = FindUseBlock(u.Target, depth - 1);
+            var block = FindUseBlock(u.Target, blockMap, depth - 1);
             if (block != null) return block;
         }
         return null;
@@ -557,6 +593,13 @@ sealed class VectorBufferAllocator
                     valueAssignments[interval.Value] = poolName;
                 if (interval.BroadcastName != null)
                     broadcastAssignments[interval.BroadcastName] = poolName;
+
+                if (DebugPool)
+                {
+                    System.Console.Error.WriteLine(
+                        $"  {poolName} <- [{interval.Start}..{interval.End}] " +
+                        $"{interval.Value?.ToString() ?? interval.BroadcastName}");
+                }
             }
         }
 

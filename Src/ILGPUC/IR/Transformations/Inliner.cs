@@ -80,7 +80,12 @@ sealed class Inliner(TransformationArgs args) : Transformation(args)
             // external method references that couldn't be resolved).
             // Check Count > 0 before accessing EntryBlock to avoid
             // an assertion failure on methods with empty value lists.
+            // Self-calls cannot be inlined either: splicing a method into
+            // itself wires the caller's exit back to the inlined
+            // continuation, producing an exit-less CFG cycle that fails
+            // sealing (BCL IsSupported stubs are self-recursive).
             if (call.Target.IsInline
+                && call.Target != transform.OldMethod
                 && call.Target.Count > 0
                 && call.Target.EntryBlock is not null)
                 transform.SpecializeMethodCall(call);

@@ -135,6 +135,13 @@
             <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Arm64" />
         </Remapping>
     </Type>
+    <Type Name="System.Numerics.Vector4">
+        <Remapping>
+            <Remap Name="Create" Target="PlatformSupport.CreateVector4">
+                <Specialization Type="float,float,float,float" />
+            </Remap>
+        </Remapping>
+    </Type>
     <Type Name="ILGPU.Runtime.Accelerator">
         <Generators Target="Frontend.Intrinsic.Intrinsics">
             <Generator Name="get_CurrentType" Target="Accelerator_CurrentType" />

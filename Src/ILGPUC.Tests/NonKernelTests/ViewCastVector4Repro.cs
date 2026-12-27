@@ -233,6 +233,17 @@ public sealed class ViewCastVector4Repro(ITestOutputHelper output)
         }
     }
 
+    private static void KernelVector4Ctor(
+        Index1D index,
+        ArrayView1D<float, Stride1D.Dense> x,
+        ArrayView<float> output)
+    {
+        var v = x.BaseView.Cast<Vector4>();
+        var e = v[index.X];
+        var scaled = new Vector4(e.X * 2, e.Y * 2, e.Z * 2, e.W * 2);
+        output[index] = scaled.X + scaled.Y + scaled.Z + scaled.W;
+    }
+
     private void Run(string name, OptimizationLevel opt = OptimizationLevel.O1)
     {
         var helper = new CompilationHelper(BackendType.Metal);
@@ -253,4 +264,5 @@ public sealed class ViewCastVector4Repro(ITestOutputHelper output)
     [SkippableFact] public void Pair4VerbatimO2_Metal() => Run(nameof(KernelPair4Verbatim), OptimizationLevel.O2);
     [SkippableFact] public void Pair4Hoisted_Metal() => Run(nameof(KernelPair4Hoisted));
     [SkippableFact] public void Pair4HoistedO2_Metal() => Run(nameof(KernelPair4Hoisted), OptimizationLevel.O2);
+    [SkippableFact] public void Vector4Ctor_Metal() => Run(nameof(KernelVector4Ctor));
 }

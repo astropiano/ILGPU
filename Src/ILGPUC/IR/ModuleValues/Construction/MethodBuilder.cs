@@ -397,6 +397,36 @@ class MethodBuilder : PureValueBuilder
     }
 
     /// <summary>
+    /// Finds the exit block, dumping all reachable blocks and their
+    /// successors to stderr when none exists (diagnosing malformed CFGs
+    /// that lost their return path during transformation).
+    /// </summary>
+    private BasicBlock FindExitBlockDebug(
+        BlockCollection allBlocks,
+        BasicBlock entryBlock)
+    {
+        foreach (var block in allBlocks)
+        {
+            if (block.GetSuccessors<Forwards>().Length < 1)
+                return block;
+        }
+
+        System.Console.Error.WriteLine(
+            $"ILGPU_DEBUG_SEAL: no exit block in {Method.Declaration}, " +
+            $"{allBlocks.Count} reachable blocks:");
+        foreach (var block in allBlocks)
+        {
+            System.Console.Error.Write($"  {block}: ->");
+            foreach (var succ in block.GetSuccessors<Forwards>())
+                System.Console.Error.Write($" {succ}");
+            System.Console.Error.WriteLine();
+            foreach (var value in block)
+                System.Console.Error.WriteLine($"      {value}");
+        }
+        throw entryBlock.GetInvalidOperationException();
+    }
+
+    /// <summary>
     /// Seals the underlying method.
     /// </summary>
     /// <return>The created method.</return>
@@ -421,7 +451,9 @@ class MethodBuilder : PureValueBuilder
             ReversePostOrder<BasicBlock>,
             BasicBlock.SuccessorsProvider<Forwards>,
             Forwards>(_blocks.Count);
-        var exitBlock = allBlocks.FindExitBlock();
+        var exitBlock = System.Environment.GetEnvironmentVariable("ILGPU_DEBUG_SEAL") is not null
+            ? FindExitBlockDebug(allBlocks, entryBlock)
+            : allBlocks.FindExitBlock();
 
         // Seal all reachable blocks
         foreach (var block in allBlocks)

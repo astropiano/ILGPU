@@ -46,6 +46,23 @@ static class PlatformSupport
     public static bool Wasm => false;
 
     /// <summary>
+    /// Creates a <see cref="System.Numerics.Vector4"/> from its components
+    /// without dispatching through <c>Vector128.Create</c> — its BCL body
+    /// branches on <c>AdvSimd.IsSupported</c>-style JIT intrinsics (self-
+    /// recursive stub IL) that have no meaning in device code.
+    /// </summary>
+    public static System.Numerics.Vector4 CreateVector4(
+        float x, float y, float z, float w)
+    {
+        var result = new System.Numerics.Vector4();
+        result.X = x;
+        result.Y = y;
+        result.Z = z;
+        result.W = w;
+        return result;
+    }
+
+    /// <summary>
     /// Helpers to map <see cref="System.BitConverter"/> methods to internal methods.
     /// </summary>
     internal static class BitConverter

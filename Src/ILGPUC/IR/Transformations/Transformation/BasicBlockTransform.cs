@@ -367,7 +367,10 @@ sealed class BasicBlockTransform :
         foreach (var phi in phiValues)
         {
             var resolved = _parent.Rewrite(phi);
+            // Drop phis that ended up with no arguments (dead placeholder
+            // or dead input): a phi without in-edges has no defined value.
             if (resolved is PhiValue resolvedPhi
+                && resolvedPhi.NumArguments > 0
                 && visited.Add(resolvedPhi))
             {
                 // Skip phis that already belong to a different current-gen

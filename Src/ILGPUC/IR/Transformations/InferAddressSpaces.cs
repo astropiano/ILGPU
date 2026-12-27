@@ -58,6 +58,22 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
         Value sourceValue,
         TypeValue targetType)
     {
+        // Pointer case: reinterpret the element type while preserving the
+        // pointer's address space (e.g. a struct-of-Global-view pointer read
+        // as a struct-of-Generic-view pointer — identical layout)
+        if (sourceValue.Type is PointerType sourcePtr &&
+            targetType is PointerType targetPtr &&
+            !sourcePtr.ElementType.Equals(targetPtr.ElementType))
+        {
+            sourceValue = transform.CreatePointerCast(
+                location,
+                sourceValue,
+                targetPtr.ElementType);
+        }
+
+        if (sourceValue.Type.Equals(targetType))
+            return sourceValue;
+
         // Simple case: scalar address space cast
         if (sourceValue.Type is AddressSpaceType &&
             targetType is AddressSpaceType targetAddrType)
@@ -118,6 +134,7 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
         MapBasicBlockValue<Alloca>(RewriteAlloca);
         MapBasicBlockValue<PhiValue>(RewritePhiValue);
         MapBasicBlockValue<MethodCall>(RewriteMethodCall);
+        MapBasicBlockValue<Store>(RewriteStore);
 
         MapMethodValue<Parameter>(RewriteParameter);
     }
@@ -140,12 +157,12 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
             sourceValue.Type is AddressSpaceType sourceType &&
             sourceType.AddressSpace == cast.TargetAddressSpace)
         {
-            return sourceValue;
+            return rewriter.Rewrite(sourceValue);
         }
 
         // Check for trivially redundant casts (source and target are the same)
         if (cast.SourceType.AddressSpace == cast.TargetAddressSpace)
-            return sourceValue;
+            return rewriter.Rewrite(sourceValue);
 
         // If the source is inferred as a specific space (Local, Shared, Global)
         // and the cast targets Generic, the cast is unnecessary — specific-space
@@ -154,7 +171,7 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
         if (cast.TargetAddressSpace == MemoryAddressSpace.Generic
             && inferredSpace != MemoryAddressSpace.Generic)
         {
-            return sourceValue;
+            return rewriter.Rewrite(sourceValue);
         }
 
         return cast;
@@ -235,10 +252,14 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
             return transform.CreateAlloca(alloca.Location, specializedType, arrayLength)
                 ?? alloca;
 
+        var newLength = transform.Rewrite(alloca.ArrayLengthValue);
+        if (newLength is null)
+            return alloca;
+
         return transform.CreateAlloca(
             alloca.Location,
             specializedType,
-            alloca.ArrayLengthValue)
+            newLength)
             ?? alloca;
     }
 
@@ -290,14 +311,28 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
             specializedType,
             phiValue.NumArguments);
 
+        // Pre-register the replacement BEFORE resolving arguments — the
+        // framework only maps oldPhi -> result after this converter returns,
+        // so a self-referencing loop phi's argument would otherwise resolve
+        // to the stale placeholder created by ProcessBlock and capture it in
+        // baked pure-value trees (orphaning it once superseded).
+        transform.Replace(phiValue, phiBuilder.PhiValue);
+
         // Add all arguments with appropriate casts
         for (int i = 0; i < phiValue.NumArguments; i++)
         {
-            var node = phiValue.Arguments[i];
+            // Resolve the argument to its current-gen counterpart so the
+            // converter-created phi doesn't retain old-gen operand
+            // references (PhiRewriter.Finish skips argument wiring for
+            // converter-replaced phis).
+            var node = transform.Rewrite(phiValue.Arguments[i]);
             // Resolve source block to current-gen so the converter-created
             // phi doesn't retain old-gen source references (PhiRewriter.Finish
             // skips argument wiring for converter-replaced phis).
-            var source = transform.RewriteAs<BasicBlock>(phiValue.Sources[i]);
+            var source = transform.Rewrite(phiValue.Sources[i]);
+
+            if (node is null || source is not BasicBlock newSource)
+                continue;
 
             // Create specialized value (with casts) to match the new type
             var castedNode = CreateSpecializedValue(
@@ -306,7 +341,7 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
                 node,
                 specializedType);
 
-            phiBuilder.AddArgument(source, castedNode);
+            phiBuilder.AddArgument(newSource, castedNode);
         }
 
         return phiBuilder.Seal();
@@ -413,7 +448,8 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
             return call;
 
         var location = call.Location;
-        var callBuilder = transform.CreateCall(location, call.Target);
+        var newTarget = transform.RewriteAs<Method>(call.Target);
+        var callBuilder = transform.CreateCall(location, newTarget);
         bool anyChanges = false;
 
         // Add arguments, potentially with casts to match parameter types.
@@ -422,6 +458,9 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
         for (int i = 0; i < call.Arguments.Length; ++i)
         {
             var arg = call.Arguments[i];
+            var newArg = transform.Rewrite(arg);
+            if (newArg is null)
+                return call;
             var param = call.Target.Parameters[i];
 
             // Get detailed analysis information for the argument
@@ -449,7 +488,7 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
                 var castedArg = CreateSpecializedValue(
                     transform,
                     location,
-                    arg,
+                    newArg,
                     paramSpecializedType);
                 callBuilder.Add(castedArg);
                 anyChanges = true;
@@ -461,17 +500,47 @@ sealed class InferAddressSpaces(TransformationArgs args) : Transformation(args)
                 var castedArg = CreateSpecializedValue(
                     transform,
                     location,
-                    arg,
+                    newArg,
                     argSpecializedType);
                 callBuilder.Add(castedArg);
                 anyChanges = true;
             }
             else
             {
-                callBuilder.Add(arg);
+                callBuilder.Add(newArg);
             }
         }
 
         return anyChanges ? callBuilder.Seal() : call;
+    }
+
+    /// <summary>
+    /// Rewrites store operations to reconcile the stored value's type with the
+    /// (potentially specialized) element type of the target pointer. Alloca
+    /// specialization derives its element type from merged store-value
+    /// analysis, so the stored value may legitimately arrive with a diverging
+    /// nested address space (e.g. a struct-of-Generic-view value stored into a
+    /// struct-of-Global-view slot).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private Value? RewriteStore(BasicBlockTransform transform, Store store)
+    {
+        var newTarget = transform.Rewrite(store.Target);
+        var newValue = transform.Rewrite(store.Value);
+        if (newTarget is null || newValue is null)
+            return store;
+
+        if (newTarget.Type is PointerType pointerType &&
+            !pointerType.ElementType.Equals(newValue.Type))
+        {
+            newValue = CreateSpecializedValue(
+                transform,
+                store.Location,
+                newValue,
+                pointerType.ElementType);
+        }
+
+        return transform.CreateStore(store.Location, newTarget, newValue)
+            ?? (Value)store;
     }
 }

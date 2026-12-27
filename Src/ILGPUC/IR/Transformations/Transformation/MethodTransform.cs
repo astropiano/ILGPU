@@ -265,10 +265,15 @@ sealed class MethodTransform :
                 // RebuildAndMemoize the chain may have been extended
                 // (e.g. phi_A → phi_B → new_placeholder) and we need
                 // the latest entry.
-                while (ModuleTransform.TryGetReplaced(cycleReplacement, out var next)
-                    && next is not null
-                    && next != cycleReplacement)
+                for (int steps = 0;
+                    ModuleTransform.TryGetReplaced(cycleReplacement, out var next)
+                        && next is not null
+                        && next != cycleReplacement;
+                    ++steps)
                 {
+                    if (steps > 256)
+                        throw new InvalidOperationException(
+                            $"replacement chain cycle: {cycleReplacement} -> {next}");
                     cycleReplacement = next;
                 }
                 return cycleReplacement;
@@ -487,10 +492,34 @@ sealed class MethodTransform :
                 for (int i = 0; i < phiV.NumArguments; i++)
                 {
                     var source = Rewrite(phiV.Sources[i]);
-                    if (source is not BasicBlock newSource) continue;
+                    if (source is not BasicBlock newSource)
+                    {
+                        PhiDropDiag(OldMethod, phiV, i, $"source->{source?.GetType().Name ?? "null"}");
+                        continue;
+                    }
+                    if (newSource.Generation != Generation
+                        && newSource.Method != OldMethod)
+                    {
+                        // A source that resolves to a block that is neither
+                        // current-gen nor a member of the old method (e.g.,
+                        // a block orphaned by an earlier transform) is not
+                        // part of the new CFG — the edge is dead. Adding it
+                        // would record a phi use on a block absent from the
+                        // dominator tree, which crashes CodePlacement.
+                        PhiDropDiag(
+                            OldMethod, phiV, i,
+                            $"stale-source {newSource} gen={newSource.Generation} cur={Generation}");
+                        continue;
+                    }
 
                     var argument = Rewrite(phiV.Arguments[i]);
-                    if (argument is null) continue;
+                    if (argument is null)
+                    {
+                        PhiDropDiag(
+                            OldMethod, phiV, i,
+                            $"argument {phiV.Arguments[i]} resolved to null");
+                        continue;
+                    }
 
                     // Only add arguments whose type matches the phi type
                     // (structural equality via Equals). Arguments whose
@@ -499,18 +528,19 @@ sealed class MethodTransform :
                     // declared Generic) are reconciled with a cast instead
                     // of being dropped — dropping a predecessor's operand
                     // leaves a malformed phi that reads uninitialized
-                    // storage downstream.
-                    if (!argument.Type.Equals(newPhiType)
-                        && argument.Type is AddressSpaceType
-                        && newPhiType is AddressSpaceType newPhiAddrType)
-                    {
-                        argument = blockTransform.CreateAddressSpaceCast(
-                            phiV.Location,
-                            argument,
-                            newPhiAddrType.AddressSpace);
-                    }
-                    if (argument.Type.Equals(newPhiType))
+                    // storage downstream. The same applies recursively to
+                    // pointer element types and view fields nested inside
+                    // structures.
+                    if (!argument.Type.Equals(newPhiType))
+                        argument = ReconcileValueType(
+                            blockTransform, phiV.Location,
+                            argument, newPhiType);
+                    if (argument is not null && argument.Type.Equals(newPhiType))
                         phiBuilder.AddArgument(newSource, argument);
+                    else
+                        PhiDropDiag(
+                            OldMethod, phiV, i,
+                            $"type {argument?.Type} != {newPhiType}");
                 }
 
                 newValue = phiBuilder.Seal();
@@ -599,6 +629,27 @@ sealed class MethodTransform :
                 return newParam;
             }
 
+            // A parameter of an unmapped method that shares OldMethod's
+            // source MethodBase — e.g. an [Inline] specialization of the
+            // method being transformed whose body was spliced in during an
+            // earlier pass. The specialization's parameter is the same
+            // logical parameter, so the same-index parameter of the old
+            // method is the correct substitution (resolved through Rewrite
+            // to its new-method counterpart). Leaving it unmapped produces
+            // phis with a missing predecessor operand (reads of
+            // uninitialized storage in generated code).
+            if (param.Method.Source is { } paramSource
+                && paramSource == OldMethod.Source
+                && param.Index < OldMethod.NumParameters)
+            {
+                var newParam = Rewrite(OldMethod.Parameters[param.Index]);
+                if (newParam is not null)
+                {
+                    Replace(oldValue, newParam);
+                    return newParam;
+                }
+            }
+
             // The parameter's method hasn't been transformed yet in this
             // pass (methods are processed sequentially in RPO). Return
             // null — the MethodCall using this parameter will produce a
@@ -612,6 +663,70 @@ sealed class MethodTransform :
         // Module-level value (Global, TypeValue, UndefinedValue, Method)
         newValue = ModuleTransform.Rewrite(oldValue);
         return newValue;
+    }
+
+    /// <summary>
+    /// Reconciles an argument's type with a target type when they differ only
+    /// in address-space specialization — at the top level (address-space
+    /// cast), inside pointer element types (pointer cast), or recursively
+    /// inside structure fields. Returns the original value unchanged when no
+    /// reconciliation applies.
+    /// </summary>
+    private static Value? ReconcileValueType(
+        BasicBlockTransform blockTransform,
+        Location location,
+        Value argument,
+        TypeValue targetType)
+    {
+        var argType = argument.Type;
+        if (argType.Equals(targetType))
+            return argument;
+
+        if (argType is AddressSpaceType && targetType is AddressSpaceType targetAddr)
+            return blockTransform.CreateAddressSpaceCast(
+                location, argument, targetAddr.AddressSpace);
+
+        if (argType is PointerType argPtr
+            && targetType is PointerType targetPtr
+            && argPtr.AddressSpace == targetPtr.AddressSpace)
+        {
+            return blockTransform.CreatePointerCast(
+                location, argument, targetPtr.ElementType);
+        }
+
+        if (argType is StructureType argStruct
+            && targetType is StructureType targetStruct
+            && argStruct.NumFields == targetStruct.NumFields)
+        {
+            var builder = blockTransform.CreateStructure(location, targetStruct);
+            for (int i = 0; i < argStruct.NumFields; i++)
+            {
+                var access = new FieldAccess(i);
+                var field = blockTransform.CreateGetField(
+                    location, argument, new FieldSpan(access));
+                field = ReconcileValueType(
+                    blockTransform, location, field, targetStruct[access]);
+                if (field is null)
+                    return argument;
+                builder.Add(field);
+            }
+            return builder.Seal();
+        }
+
+        return argument;
+    }
+
+    private static void PhiDropDiag(Method method, PhiValue phi, int argIndex, string reason)
+    {
+        var path = Environment.GetEnvironmentVariable("ILGPU_DEBUG_PHIDROP");
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            System.IO.File.AppendAllText(
+                path,
+                $"PHI-DROP {method.Name} {phi} arg{argIndex}: {reason}\n");
+        }
+        catch { }
     }
 
     /// <summary>
@@ -1182,6 +1297,27 @@ sealed class MethodTransform :
     void IMethodPhiRewriter.EndPhiWiring()
     {
         _inPhiWiring = false;
+    }
+
+    /// <inheritdoc/>
+    Value? IMethodPhiRewriter.ReconcilePhiArgument(
+        PhiValue placeholder,
+        Value argument)
+    {
+        BasicBlockTransform? blockTransform = null;
+        try
+        {
+            blockTransform =
+                this[placeholder.BasicBlock] as BasicBlockTransform;
+        }
+        catch (KeyNotFoundException) { }
+        if (blockTransform is null)
+            return null;
+        var result = ReconcileValueType(
+            blockTransform, placeholder.Location, argument, placeholder.Type);
+        return result is not null && result.Type.Equals(placeholder.Type)
+            ? result
+            : null;
     }
 
     /// <summary>

@@ -233,6 +233,69 @@ public sealed class ViewCastVector4Repro(ITestOutputHelper output)
         }
     }
 
+    /// <summary>Minimal form of VariantGemvPair8's inner j-loop: several
+    /// loop-carried accumulators updated under an if/else select chain on
+    /// the induction variable. Miscompiled to rel-error=1.0 output
+    /// (one accumulator dropped its update) while reporting 400+ GB/s.</summary>
+    private static void KernelSelectAccum(
+        Index1D index,
+        ArrayView1D<float, Stride1D.Dense> x,
+        ArrayView<float> output)
+    {
+        var v0 = 0.0f;
+        var v1 = 0.0f;
+        var v2 = 0.0f;
+        var v3 = 0.0f;
+        for (var i = 0; i < 4; i++)
+        {
+            var d = x[index * 4 + i];
+            if (i == 0) v0 += d;
+            else if (i == 1) v1 += d;
+            else if (i == 2) v2 += d;
+            else v3 += d;
+        }
+        output[index * 4] = v0;
+        output[index * 4 + 1] = v1;
+        output[index * 4 + 2] = v2;
+        output[index * 4 + 3] = v3;
+    }
+
+    /// <summary>Nested form matching VariantGemvPair8 exactly: the select
+    /// chain lives in an inner loop whose condition reads a uniform
+    /// parameter (columns) combined with the induction variable.</summary>
+    private static void KernelSelectAccumNested(
+        Index1D index, int columns,
+        ArrayView1D<float, Stride1D.Dense> x,
+        ArrayView<float> output)
+    {
+        var column0 = index.X * 4;
+        var v0 = 0.0f;
+        var v1 = 0.0f;
+        var v2 = 0.0f;
+        var v3 = 0.0f;
+        for (var lp = 0; lp < 8; lp++)
+        {
+            for (var j = 0; j < 4; j++)
+            {
+                if (column0 + j < columns)
+                {
+                    var d = x[lp * 4 + j];
+                    if (j == 0) v0 += d;
+                    else if (j == 1) v1 += d;
+                    else if (j == 2) v2 += d;
+                    else v3 += d;
+                }
+            }
+        }
+        if (index.X == 0)
+        {
+            output[0] = v0;
+            output[1] = v1;
+            output[2] = v2;
+            output[3] = v3;
+        }
+    }
+
     private static void KernelVector4Ctor(
         Index1D index,
         ArrayView1D<float, Stride1D.Dense> x,
@@ -265,4 +328,8 @@ public sealed class ViewCastVector4Repro(ITestOutputHelper output)
     [SkippableFact] public void Pair4Hoisted_Metal() => Run(nameof(KernelPair4Hoisted));
     [SkippableFact] public void Pair4HoistedO2_Metal() => Run(nameof(KernelPair4Hoisted), OptimizationLevel.O2);
     [SkippableFact] public void Vector4Ctor_Metal() => Run(nameof(KernelVector4Ctor));
+    [SkippableFact] public void SelectAccum_Metal() => Run(nameof(KernelSelectAccum));
+    [SkippableFact] public void SelectAccumO2_Metal() => Run(nameof(KernelSelectAccum), OptimizationLevel.O2);
+    [SkippableFact] public void SelectAccumNested_Metal() => Run(nameof(KernelSelectAccumNested));
+    [SkippableFact] public void SelectAccumNestedO2_Metal() => Run(nameof(KernelSelectAccumNested), OptimizationLevel.O2);
 }

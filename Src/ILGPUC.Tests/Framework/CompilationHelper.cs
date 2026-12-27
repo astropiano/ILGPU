@@ -98,6 +98,22 @@ sealed class CompilationHelper : DisposeBase
     }
 
     /// <summary>
+    /// Stage 1b: applies the global optimization pipeline and returns the
+    /// optimized module (no backend transforms applied).
+    /// </summary>
+    public IRModule GetOptimizedModule(
+        MethodInfo method,
+        CompilationProperties? props = null,
+        BackendType? backendType = null)
+    {
+        var properties = props ?? new CompilationProperties();
+        var bt = backendType ?? _defaultBackendType;
+        var rawModule = CompileToModule(method, properties, bt);
+        var optTransformer = properties.OptimizationLevel.CreateTransformer();
+        return optTransformer.Apply(properties, _typeManager, rawModule);
+    }
+
+    /// <summary>
     /// Stage 1: dump normalized IR at any pipeline point.
     /// </summary>
     public string GetNormalizedIR(

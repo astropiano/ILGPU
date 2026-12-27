@@ -3,6 +3,16 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <!-- Consumers building ILGPUC as a project reference inside a RID-
+         specific publish on a foreign host hit dotnet/sdk#47651: the P2P
+         traversal undefines RuntimeIdentifier, and propagated
+         SelfContained triggers UseCurrentRuntimeIdentifier → inner builds
+         re-infer the HOST rid and demand host-rid assets (NETSDK1047).
+         ILGPUC_RID_AGNOSTIC in the environment marks the tool rid-
+         agnostic; consumers also seed PublishRuntimeIdentifier=<target
+         rid> so publish-time RID resolution lands on the covered rid
+         (see aixn's build/local.sh docker mode). -->
+    <IsRidAgnostic Condition="'$(ILGPUC_RID_AGNOSTIC)' != ''">true</IsRidAgnostic>
   </PropertyGroup>
 
   <PropertyGroup>

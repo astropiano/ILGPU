@@ -42,6 +42,15 @@ sealed class CPUExpressionEmitter(
     { get; set; }
 
     /// <summary>
+    /// Select-temp names already declared in this method. The same
+    /// Predicate can be emitted more than once (e.g., a loop's condition
+    /// block is re-emitted at the back edge) — declaring the temp again
+    /// would collide with the outer declaration.
+    /// </summary>
+    private readonly System.Collections.Generic.HashSet<string>
+        _declaredSelectTemps = new();
+
+    /// <summary>
     /// Returns the broadcast temp name for the given value, applying
     /// overrides if available. Keying by the IR value's ID (not the
     /// result's pool slot name) ensures each call site gets a unique
@@ -75,15 +84,9 @@ sealed class CPUExpressionEmitter(
     /// Returns the C# type name for an IR type, handling both primitives
     /// and structs. Used for generic type parameters in PointerLoad/Store.
     /// </summary>
-    private string GetTypeNameForCodegen(TypeValue type)
-    {
-        if (type is PrimitiveType pt)
-            return ((CPULanguageConfiguration)context.LanguageConfig)
-                .GetPrimitiveTypeName(pt.BasicValueType);
-        if (type is StructureType st)
-            return $"struct_{st.Id}";
-        return "int";
-    }
+    private string GetTypeNameForCodegen(TypeValue type) =>
+        VectorizationAnalysis.GetScalarTypeName(
+            type, (CPULanguageConfiguration)context.LanguageConfig);
 
     /// <summary>
     /// Emits a load operation. When the source is a LoadElementAddress on a
@@ -99,7 +102,44 @@ sealed class CPUExpressionEmitter(
             var view = ResolveOperand(lea.Source);
             var index = ResolveOperand(lea.Offset);
 
-            if (analysis.IsScalar(lea.Offset))
+            if (!analysis.IsScalar(lea.Source)
+                && !analysis.IsScalar(lea.Offset)
+                && lea.Source.Type is ViewType
+                && context.NeedsVariable(lea.Source))
+            {
+                // The view itself is vectorized — each lane loads one
+                // element from its own view.
+                var idxExpr = analysis.IsScalar(lea.Offset)
+                    ? index : $"{index}[_si]";
+                context.WriteLine(
+                    "for (int _si = 0; _si < SIMDWidth; _si++)");
+                context.OpenScope();
+                context.WriteLine(
+                    $"{result}[_si] = {ActiveMaskName}[_si] " +
+                    $"? {view}[_si][{idxExpr}] : default;");
+                context.CloseScope();
+            }
+            else if (!analysis.IsScalar(lea.Source)
+                && !analysis.IsScalar(lea.Offset))
+            {
+                // Vectorized base without view-vector storage: per-lane
+                // dereference. Per-lane pointers are stored as nint[] and
+                // need an element-type cast before indexing.
+                var idxExpr = analysis.IsScalar(lea.Offset)
+                    ? index : $"{index}[_si]";
+                var laneBase = lea.Source.Type is PointerType lpt
+                    ? $"(({GetTypeNameForCodegen(lpt.ElementType)}*)" +
+                      $"{view}[_si])"
+                    : view;
+                context.WriteLine(
+                    "for (int _si = 0; _si < SIMDWidth; _si++)");
+                context.OpenScope();
+                context.WriteLine(
+                    $"{result}[_si] = {ActiveMaskName}[_si] " +
+                    $"? {laneBase}[{idxExpr}] : default;");
+                context.CloseScope();
+            }
+            else if (analysis.IsScalar(lea.Offset))
             {
                 // Use 'var' only for inline declarations; pre-declared
                 // variables (e.g., pool redirects) must not re-declare.
@@ -173,7 +213,25 @@ sealed class CPUExpressionEmitter(
             var view = ResolveOperand(lea.Source);
             var index = ResolveOperand(lea.Offset);
 
-            if (analysis.IsScalar(lea.Offset))
+            if (!analysis.IsScalar(lea.Source)
+                && lea.Source.Type is ViewType
+                && context.NeedsVariable(lea.Source))
+            {
+                // The view itself is vectorized — each lane stores one
+                // element into its own view.
+                var idxExpr = analysis.IsScalar(lea.Offset)
+                    ? index : $"{index}[_si]";
+                var valExpr = analysis.IsScalar(store.Value)
+                    ? value : $"{value}[_si]";
+                context.WriteLine(
+                    "for (int _si = 0; _si < SIMDWidth; _si++)");
+                context.OpenScope();
+                context.WriteLine(
+                    $"if ({ActiveMaskName}[_si]) " +
+                    $"{view}[_si][{idxExpr}] = {valExpr};");
+                context.CloseScope();
+            }
+            else if (analysis.IsScalar(lea.Offset))
             {
                 // For scalar index into a view, extract lane 0 if value is vectorized
                 if (!analysis.IsScalar(store.Value))
@@ -496,6 +554,15 @@ sealed class CPUExpressionEmitter(
             context.WriteLine(
                 $"CPUMathIntrinsics.Divide<{elemType}>(" +
                     $"{result}, {bcast}, {operand});");
+            return;
+        }
+
+        // Bitwise NOT on bool operands has no IBitwiseOperators<bool>
+        // implementation — lower it to a mask negation instead.
+        if (unary.Kind == UnaryArithmeticKind.Not && elemType == "bool")
+        {
+            context.WriteLine(
+                $"CPUVectorIntrinsics.NotMask({result}, {operand});");
             return;
         }
 
@@ -851,29 +918,46 @@ sealed class CPUExpressionEmitter(
         var falseVal = ResolveOperand(predicate.FalseValue);
         var result = context.GetValueName(predicate);
 
-        if (analysis.IsScalar(predicate.Condition))
-        {
-            // Scalar condition — plain ternary
-            context.WriteLine(
-                $"var {result} = {condition} ? {trueVal} : {falseVal};");
-            return;
-        }
-
-        // Vectorized condition — use Select with explicit type arg
-        var config = (CPULanguageConfiguration)context.LanguageConfig;
-        var elemType = predicate.Type is PrimitiveType pt
-            ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
-
         // Use the value's unique ID for temporary variable names to avoid
         // collisions when multiple Predicate values reuse the same pool slot.
         var uid = predicate.Id;
+
+        if (analysis.IsScalar(predicate))
+        {
+            // Fully scalar predicate — plain ternary. Only declare when
+            // the value has no pre-allocated variable.
+            context.WriteLine(context.NeedsVariable(predicate)
+                ? $"{result} = {condition} ? {trueVal} : {falseVal};"
+                : $"var {result} = {condition} ? {trueVal} : {falseVal};");
+            return;
+        }
+
+        // Vectorized predicate — use Select with explicit type arg
+        var config = (CPULanguageConfiguration)context.LanguageConfig;
+        var elemType =
+            VectorizationAnalysis.GetVectorElemTypeName(
+                predicate.Type, config);
+
+        // A scalar condition needs broadcasting into a mask for Select.
+        if (analysis.IsScalar(predicate.Condition))
+        {
+            var condBcast = $"_selcond_{uid}";
+            if (_declaredSelectTemps.Add(condBcast))
+                context.WriteLine(
+                    $"var {condBcast} = new bool[SIMDWidth];");
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<bool>(" +
+                $"{condBcast}, {condition});");
+            condition = condBcast;
+        }
 
         // Ensure true/false values are vectorized (broadcast if scalar)
         if (analysis.IsScalar(predicate.TrueValue))
         {
             var bcast = $"_sel_{uid}_t";
-            context.WriteLine(
-                $"var {bcast} = new {elemType}[SIMDWidth];");
+            if (_declaredSelectTemps.Add(bcast))
+                context.WriteLine(
+                    $"var {bcast} = new {elemType}[SIMDWidth];");
             context.WriteLine(
                 $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
                 $"{bcast}, {trueVal});");
@@ -882,8 +966,9 @@ sealed class CPUExpressionEmitter(
         if (analysis.IsScalar(predicate.FalseValue))
         {
             var bcast = $"_sel_{uid}_f";
-            context.WriteLine(
-                $"var {bcast} = new {elemType}[SIMDWidth];");
+            if (_declaredSelectTemps.Add(bcast))
+                context.WriteLine(
+                    $"var {bcast} = new {elemType}[SIMDWidth];");
             context.WriteLine(
                 $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
                 $"{bcast}, {falseVal});");

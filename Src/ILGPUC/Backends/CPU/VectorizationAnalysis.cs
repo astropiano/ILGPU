@@ -66,6 +66,9 @@ sealed class VectorizationAnalysis
         return value switch
         {
             ConvertValue conv => IsScalar(conv.Value),
+            // Casts (view casts, address-space casts, bit casts, …) are
+            // scalar when their source is — a uniform view stays uniform.
+            CastValue cast => IsScalar(cast.Source),
             BinaryArithmeticValue bin => IsScalar(bin.Left) && IsScalar(bin.Right),
             UnaryArithmeticValue un => IsScalar(un.Value),
             CompareValue cmp => IsScalar(cmp.Left) && IsScalar(cmp.Right),
@@ -267,6 +270,18 @@ sealed class VectorizationAnalysis
         // For non-primitive types, use scalar type for now
         return GetScalarTypeName(baseType, config);
     }
+
+    /// <summary>
+    /// Gets the element type name for a vectorized value — usable as a
+    /// generic type argument (pointers map to <c>nint</c>, which their
+    /// per-lane <c>nint[]</c> storage actually contains).
+    /// </summary>
+    public static string GetVectorElemTypeName(
+        TypeValue type,
+        CPULanguageConfiguration config) =>
+        type is PointerType
+            ? "nint"
+            : GetScalarTypeName(type, config);
 
     /// <summary>
     /// Gets the scalar type name for a type value.

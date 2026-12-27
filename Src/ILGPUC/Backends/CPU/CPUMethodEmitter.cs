@@ -68,6 +68,58 @@ sealed class CPUMethodEmitter(
     /// <summary>
     /// Emits a single vectorized method implementation.
     /// </summary>
+    /// <summary>
+    /// Whether the current module's entry point requires cooperative group
+    /// execution — one real thread per group member with working barriers,
+    /// shared memory, and warp primitives. Set when the entry point takes
+    /// a <c>KernelIndex</c> (grouped launch) and the module uses any
+    /// cross-thread facility that single-threaded lane emulation cannot
+    /// model correctly.
+    /// </summary>
+    private bool cooperative;
+
+    /// <summary>
+    /// Whether the emitted entry point requires cooperative group
+    /// execution — surfaced on <c>CodeGenerationResult</c> so the
+    /// launcher emitter can drive the grouped thread loop.
+    /// </summary>
+    public bool RequiresCooperativeExecution { get; private set; }
+
+    /// <summary>
+    /// Returns true when any method in the module uses shared memory,
+    /// barriers, or warp primitives — facilities that require real
+    /// cross-thread semantics for grouped launches.
+    /// </summary>
+    internal static bool ModuleNeedsCooperation(Module module)
+    {
+        foreach (var global in module.Globals)
+            if (global.AddressSpace == MemoryAddressSpace.Shared)
+                return true;
+        foreach (var method in module.Methods)
+        {
+            if (!method.HasImplementation)
+                continue;
+            foreach (var block in method.Blocks)
+            foreach (var (value, _) in block.BasicBlockValues)
+                if (value is Barrier or PredicateBarrier or WarpReduce
+                    or WarpScan or Shuffle)
+                    return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true when the entry point is a grouped
+    /// <c>KernelIndex</c> kernel whose group semantics require cooperative
+    /// execution.
+    /// </summary>
+    private bool IsCooperativeEntryPoint(Method method) =>
+        method == context.Module.EntryPoint
+        && method.Parameters.Count > 0
+        && method.Parameters[0].Type is StructureType st
+        && IsKernelIndexStructType(st)
+        && ModuleNeedsCooperation(context.Module);
+
     private void EmitVectorizedMethod(Method method)
     {
         _maskCounter = 0;
@@ -76,6 +128,10 @@ sealed class CPUMethodEmitter(
         _declaredVarNames.Clear();
 
         bool isEntryPoint = method == context.Module.EntryPoint;
+        cooperative = isEntryPoint && IsCooperativeEntryPoint(method);
+        RequiresCooperativeExecution |= cooperative;
+        if (context.IntrinsicEmitter is CPUIntrinsicEmitter cpuIntrinsics)
+            cpuIntrinsics.Cooperative = cooperative;
 
         // Perform vectorization analysis — the entry point's first parameter
         // (the thread index) is vectorized, mapping to per-lane laneIdx.
@@ -109,6 +165,14 @@ sealed class CPUMethodEmitter(
         if (poolBuffers && BufferPool != null && isEntryPoint)
         {
             EmitBufferPoolClass();
+            context.WriteLine();
+        }
+
+        // Emit the per-group execution context (shared memory, barriers,
+        // warp scratch) before the cooperative entry point method
+        if (cooperative)
+        {
+            EmitGroupContextClass();
             context.WriteLine();
         }
 
@@ -230,6 +294,8 @@ sealed class CPUMethodEmitter(
         {
             if (!first)
                 context.Write(", ");
+            if (cooperative)
+                context.Write("GroupContext _ctx, ");
             if (poolBuffers && BufferPool != null)
                 context.Write("BufferPool pool");
             else
@@ -438,6 +504,16 @@ sealed class CPUMethodEmitter(
 
         foreach (var global in context.Module.Globals)
         {
+            // In cooperative mode, shared-memory globals live on the
+            // per-group context — one allocation shared by all threads
+            // of the group — rather than a per-invocation stackalloc.
+            if (cooperative
+                && global.AddressSpace == MemoryAddressSpace.Shared)
+            {
+                context.SetValueName(global, $"_ctx.Shared_{global.Id}");
+                continue;
+            }
+
             var elemSize = global.AllocType.Size;
             var arrayLen = global.ArrayLength?.Int32Value ?? 1;
             var totalSize = arrayLen * elemSize;
@@ -472,6 +548,260 @@ sealed class CPUMethodEmitter(
         }
         if (hasGlobals)
             context.WriteLine();
+
+        // Cooperative entry points get a scalar thread-id local used by
+        // the warp/sync helpers on the group context. It is the group
+        // index field of the KernelIndex parameter ({i64 grid, i32 tid}).
+        if (cooperative && context.Module.EntryPoint.Parameters.Count > 0)
+        {
+            var param0 = context.Module.EntryPoint.Parameters[0];
+            context.WriteLine(
+                $"var _tid = {context.GetValueName(param0)}.Field1;");
+            context.WriteLine();
+        }
+    }
+
+    /// <summary>
+    /// Emits the <c>GroupContext</c> sealed class inside the kernel static
+    /// class for cooperative kernels. The context is allocated once per
+    /// group by the launcher and carries the group's real barrier,
+    /// per-warp barriers + scratch for warp primitives, and the group's
+    /// shared-memory allocations (unmanaged memory, freed on Dispose).
+    /// </summary>
+    private void EmitGroupContextClass()
+    {
+        var config = (CPULanguageConfiguration)context.LanguageConfig;
+
+        // Collect shared-memory globals needing per-group storage
+        var sharedGlobals = new List<(string FieldName, string ElemType, int Length)>();
+        foreach (var global in context.Module.Globals)
+        {
+            if (global.AddressSpace != MemoryAddressSpace.Shared)
+                continue;
+            var arrayLen = global.ArrayLength?.Int32Value ?? 1;
+            string elemType;
+            if (global.AllocType is PrimitiveType pt)
+                elemType = config.GetPrimitiveTypeName(pt.BasicValueType);
+            else if (global.AllocType is StructureType st)
+                elemType = $"struct_{st.Id}";
+            else
+                elemType = "byte";
+            sharedGlobals.Add(($"Shared_{global.Id}", elemType, arrayLen));
+        }
+
+        context.WriteLine("public sealed class GroupContext : IDisposable");
+        context.OpenScope();
+
+        context.WriteLine(
+            "public readonly System.Threading.Barrier Barrier;");
+        context.WriteLine("public readonly int GroupSize;");
+        context.WriteLine("public readonly int WarpSize;");
+        context.WriteLine(
+            "private readonly System.Threading.Barrier[] _warpBarriers;");
+        context.WriteLine(
+            "private readonly System.Collections.Concurrent." +
+            "ConcurrentDictionary<(int, System.Type), object> _warpScratch " +
+            "= new();");
+        context.WriteLine(
+            "private readonly System.Collections.Concurrent." +
+            "ConcurrentDictionary<System.Type, object> _groupScratch = new();");
+        context.WriteLine("private readonly nint[] _allocations;");
+        foreach (var (fieldName, elemType, _) in sharedGlobals)
+            context.WriteLine(
+                $"public CPURuntimeView<{elemType}> {fieldName};");
+        context.WriteLine();
+
+        // Constructor — allocate shared storage + barriers
+        context.WriteLine(
+            "public unsafe GroupContext(int groupSize, int warpSize)");
+        context.OpenScope();
+        context.WriteLine(
+            "Barrier = new System.Threading.Barrier(groupSize);");
+        context.WriteLine("GroupSize = groupSize;");
+        context.WriteLine("WarpSize = warpSize;");
+        context.WriteLine(
+            "int _warps = (groupSize + warpSize - 1) / warpSize;");
+        context.WriteLine(
+            "_warpBarriers = new System.Threading.Barrier[_warps];");
+        context.WriteLine("for (int _w = 0; _w < _warps; _w++)");
+        context.WriteLine(
+            "    _warpBarriers[_w] = new System.Threading.Barrier(" +
+            "Math.Min(warpSize, groupSize - _w * warpSize));");
+        context.WriteLine(
+            $"_allocations = new nint[{sharedGlobals.Count}];");
+        for (int i = 0; i < sharedGlobals.Count; i++)
+        {
+            var (fieldName, elemType, length) = sharedGlobals[i];
+            context.WriteLine(
+                $"{fieldName} = Alloc<{elemType}>({length}, {i});");
+        }
+        context.CloseScope();
+        context.WriteLine();
+
+        // Shared-memory allocator (unmanaged, tracked for Dispose)
+        context.WriteLine(
+            "private unsafe CPURuntimeView<T> Alloc<T>" +
+            "(long length, int slot) where T : unmanaged");
+        context.OpenScope();
+        context.WriteLine(
+            "var _ptr = (T*)NativeMemory.AllocZeroed(" +
+            "(nuint)(length * (long)sizeof(T)));");
+        context.WriteLine("_allocations[slot] = (nint)_ptr;");
+        context.WriteLine("return new CPURuntimeView<T>(_ptr, length);");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Scratch buffers — atomic per-(warp, T) lookup so racing first
+        // callers of a warp all land on one shared array.
+        context.WriteLine(
+            "private T[] WarpBuf<T>(int _w) =>");
+        context.WriteLine(
+            "    (T[])_warpScratch.GetOrAdd((_w, typeof(T)), " +
+            "_ => new T[WarpSize]);");
+        context.WriteLine(
+            "private T[] GroupBuf<T>() =>");
+        context.WriteLine(
+            "    (T[])_groupScratch.GetOrAdd(typeof(T), " +
+            "_ => new T[GroupSize]);");
+        context.WriteLine();
+
+        // Warp reduce core — scratch write, warp barrier, serial reduce,
+        // second barrier so the buffer is not overwritten while read.
+        context.WriteLine(
+            "private T WarpReduce<T>(T value, int tid, " +
+            "Func<T, T, T> op, T identity)");
+        context.OpenScope();
+        context.WriteLine("int _warp = tid / WarpSize;");
+        context.WriteLine("int _lane = tid - _warp * WarpSize;");
+        context.WriteLine("var _buf = WarpBuf<T>(_warp);");
+        context.WriteLine("_buf[_lane] = value;");
+        context.WriteLine("var _b = _warpBarriers[_warp];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("T _acc = identity;");
+        context.WriteLine(
+            "for (int _i = 0; _i < _b.ParticipantCount; _i++)");
+        context.WriteLine("    _acc = op(_acc, _buf[_i]);");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("return _acc;");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Per-kind reduce helpers
+        context.WriteLine(
+            "public T WarpReduceAdd<T>(T value, int tid) " +
+            "where T : System.Numerics.IAdditionOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a + b, " +
+            "T.AdditiveIdentity);");
+        context.WriteLine(
+            "public T WarpReduceMul<T>(T value, int tid) " +
+            "where T : System.Numerics.IMultiplyOperators<T, T, T>, " +
+            "System.Numerics.IMultiplicativeIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a * b, " +
+            "T.MultiplicativeIdentity);");
+        context.WriteLine(
+            "public T WarpReduceMin<T>(T value, int tid) " +
+            "where T : System.Numerics.INumber<T>, " +
+            "System.Numerics.IMinMaxValue<T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => T.Min(a, b), " +
+            "T.MaxValue);");
+        context.WriteLine(
+            "public T WarpReduceMax<T>(T value, int tid) " +
+            "where T : System.Numerics.INumber<T>, " +
+            "System.Numerics.IMinMaxValue<T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => T.Max(a, b), " +
+            "T.MinValue);");
+        context.WriteLine(
+            "public T WarpReduceAnd<T>(T value, int tid) " +
+            "where T : System.Numerics.IBitwiseOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a & b, " +
+            "~T.AdditiveIdentity);");
+        context.WriteLine(
+            "public T WarpReduceOr<T>(T value, int tid) " +
+            "where T : System.Numerics.IBitwiseOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a | b, " +
+            "T.AdditiveIdentity);");
+        context.WriteLine(
+            "public T WarpReduceXor<T>(T value, int tid) " +
+            "where T : System.Numerics.IBitwiseOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a ^ b, " +
+            "T.AdditiveIdentity);");
+        context.WriteLine();
+
+        // Warp shuffle — barrier-backed value exchange within the warp
+        context.WriteLine(
+            "public T WarpShuffle<T>(T value, int origin, int tid)");
+        context.OpenScope();
+        context.WriteLine("int _warp = tid / WarpSize;");
+        context.WriteLine("int _lane = tid - _warp * WarpSize;");
+        context.WriteLine("var _buf = WarpBuf<T>(_warp);");
+        context.WriteLine("_buf[_lane] = value;");
+        context.WriteLine("var _b = _warpBarriers[_warp];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("T _r = _buf[origin];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("return _r;");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Warp scan — prefix reduce over the warp's scratch buffer
+        context.WriteLine(
+            "public T WarpScan<T>(T value, int tid, " +
+            "Func<T, T, T> op, T identity, bool inclusive)");
+        context.OpenScope();
+        context.WriteLine("int _warp = tid / WarpSize;");
+        context.WriteLine("int _lane = tid - _warp * WarpSize;");
+        context.WriteLine("var _buf = WarpBuf<T>(_warp);");
+        context.WriteLine("_buf[_lane] = value;");
+        context.WriteLine("var _b = _warpBarriers[_warp];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("T _acc = identity;");
+        context.WriteLine(
+            "int _n = inclusive ? _lane + 1 : _lane;");
+        context.WriteLine("for (int _i = 0; _i < _n; _i++)");
+        context.WriteLine("    _acc = op(_acc, _buf[_i]);");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("return _acc;");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Group broadcast — group-wide scratch + group barrier
+        context.WriteLine(
+            "public T GroupBroadcast<T>(T value, int origin, int tid)");
+        context.OpenScope();
+        context.WriteLine("var _buf = GroupBuf<T>();");
+        context.WriteLine("_buf[tid] = value;");
+        context.WriteLine("Barrier.SignalAndWait();");
+        context.WriteLine("T _r = _buf[origin];");
+        context.WriteLine("Barrier.SignalAndWait();");
+        context.WriteLine("return _r;");
+        context.CloseScope();
+        context.WriteLine();
+
+        context.WriteLine("public void Dispose()");
+        context.OpenScope();
+        context.WriteLine("Barrier.Dispose();");
+        context.WriteLine(
+            "foreach (var _b in _warpBarriers) _b.Dispose();");
+        context.WriteLine("unsafe");
+        context.OpenScope();
+        context.WriteLine("foreach (var _p in _allocations)");
+        context.WriteLine(
+            "    if (_p != 0) NativeMemory.Free((void*)_p);");
+        context.CloseScope();
+        context.CloseScope();
+
+        context.CloseScope(); // class GroupContext
     }
 
     /// <summary>
@@ -542,7 +872,10 @@ sealed class CPUMethodEmitter(
         EmitLineDirective(method.EntryBlock.Location);
 
         // Create expression emitter
-        var expressionEmitter = new CPUExpressionEmitter(context, analysis);
+        var expressionEmitter = new CPUExpressionEmitter(context, analysis)
+        {
+            Cooperative = cooperative,
+        };
 
         // Set up broadcast name overrides for pooled mode. The emitter
         // constructs broadcast names as "_bcast_tmp_{value.Id}"; the
@@ -1113,7 +1446,7 @@ sealed class CPUMethodEmitter(
     {
         // Non-scalar op without its own variable — emit it into dst.
         if (!dstIsScalar
-            && arg is not PrimitiveValue and not PhiValue
+            && arg is not PrimitiveValue and not PhiValue and not Parameter
             && arg is Value<Method> methodArg
             && !context.NeedsVariable(arg)
             && !analysis.IsScalar(arg))
@@ -1127,7 +1460,7 @@ sealed class CPUMethodEmitter(
             ? exprEmitter.EmitExpression(arg)
             : context.GetValueName(arg);
 
-        if (!analysis.IsScalar(arg) && context.NeedsVariable(arg))
+        if (!analysis.IsScalar(arg))
         {
             context.WriteLine(dstIsScalar
                 ? $"{dst} = {src}[0];"
@@ -2442,7 +2775,7 @@ sealed class CPUMethodEmitter(
                 // A non-scalar argument without a materialized variable
                 // cannot be inlined as a scalar expression — emit the
                 // operation directly into the phi's storage.
-                if (arg is not PrimitiveValue and not PhiValue
+                if (arg is not PrimitiveValue and not PhiValue and not Parameter
                     && arg is Value<Method> methodArg
                     && !context.NeedsVariable(arg)
                     && !analysis.IsScalar(arg)

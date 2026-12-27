@@ -29,6 +29,15 @@ namespace ILGPUC.Backends.CPU;
 /// <param name="vectorWidth">The current vector width.</param>
 sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
 {
+    /// <summary>
+    /// Whether the current entry point is emitted for cooperative group
+    /// execution (one real thread per group member). Set by
+    /// <see cref="CPUMethodEmitter"/> per method. In cooperative mode,
+    /// barriers map to a real <c>System.Threading.Barrier</c> on the
+    /// per-group <c>_ctx</c> context instead of a no-op.
+    /// </summary>
+    public bool Cooperative { get; set; }
+
     #region Mathematical Operations
 
     /// <summary>
@@ -270,10 +279,13 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
     /// <inheritdoc/>
     /// <remarks>
     /// Barriers are no-ops in single-threaded vectorized execution.
-    /// All lanes execute in lockstep.
+    /// All lanes execute in lockstep. Cooperative entry points wait on
+    /// the group's real barrier instead.
     /// </remarks>
     public override string EmitBarrier() =>
-        "/* barrier - vectorized execution, no synchronization needed */";
+        Cooperative
+            ? "_ctx.Barrier.SignalAndWait()"
+            : "/* barrier - vectorized execution, no synchronization needed */";
 
     /// <inheritdoc/>
     public override string EmitMemoryFence() =>
@@ -316,6 +328,25 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
         BroadcastKind kind,
         ArithmeticBasicValueType type)
     {
+        var elemType = GetPrimitiveTypeName(type);
+
+        // Cooperative entry points exchange values through the group
+        // context's barrier-backed helpers.
+        if (Cooperative)
+        {
+            return kind switch
+            {
+                BroadcastKind.WarpLevel =>
+                    $"_ctx.WarpShuffle<{elemType}>({variable}, " +
+                    $"{origin}, _tid)",
+                BroadcastKind.GroupLevel =>
+                    $"_ctx.GroupBroadcast<{elemType}>({variable}, " +
+                    $"{origin}, _tid)",
+                _ => throw new ArgumentException(
+                    $"Unknown broadcast kind: {kind}")
+            };
+        }
+
         var methodName = kind switch
         {
             BroadcastKind.WarpLevel => "Broadcast",
@@ -323,7 +354,6 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
             _ => throw new ArgumentException($"Unknown broadcast kind: {kind}")
         };
 
-        var elemType = GetPrimitiveTypeName(type);
         return $"CPUVectorIntrinsics.{methodName}<{elemType}>({variable}, {origin})";
     }
 

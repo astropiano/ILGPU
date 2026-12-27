@@ -62,6 +62,17 @@ sealed class CPULauncherEmitter : LauncherEmitter
         if (callArgs.Count > 1) // has marshaled params
             ctx.WriteLine("");
 
+        // Cooperative kernels run one real thread per group member so
+        // that shared memory, barriers, and warp primitives have true
+        // cross-thread semantics. Each group gets a fresh GroupContext
+        // carrying its barrier set and shared-memory allocations.
+        if (ctx.CooperativeLaunch && ctx.KernelIndexTypeName is not null)
+        {
+            EmitCooperativeLaunch(
+                ctx, className, callArgs, pool is not null);
+            return;
+        }
+
         // Pre-allocate pooled buffer object outside the kernel loop
         if (pool != null)
         {
@@ -137,6 +148,59 @@ sealed class CPULauncherEmitter : LauncherEmitter
             $"{className}.KernelEntryPoint({string.Join(", ", callArgs)});");
 
         ctx.CloseScope(); // flat loop
+    }
+
+    /// <summary>
+    /// Emits the cooperative grouped launch: for each grid index, a fresh
+    /// <c>GroupContext</c> is created and <c>groupSize</c> dedicated
+    /// threads execute the entry point with real barrier, shared-memory,
+    /// and warp-primitive semantics.
+    /// </summary>
+    private static void EmitCooperativeLaunch(
+        LauncherEmissionContext ctx,
+        string? className,
+        List<string> callArgs,
+        bool pooled)
+    {
+        var kidxType = ctx.KernelIndexTypeName!;
+
+        // Order matters for the helper's own temps — keep the entry
+        // point invocation arguments contiguous.
+        callArgs.Add("_ctx");
+        callArgs.Add(pooled ? "pool" : "1");
+
+        ctx.WriteLine("for (long _g = 0; _g < gridSize; _g++)");
+        ctx.OpenScope();
+        ctx.WriteLine(
+            $"using var _ctx = new {className}.GroupContext(" +
+            "groupSize, simdWidth);");
+        ctx.WriteLine(
+            "var _threads = new System.Threading.Thread[groupSize];");
+        ctx.WriteLine("for (int _t = 0; _t < groupSize; _t++)");
+        ctx.OpenScope();
+        ctx.WriteLine("int _tid = _t;");
+        ctx.WriteLine("long _grid = _g;");
+        ctx.WriteLine(
+            "_threads[_t] = new System.Threading.Thread(() =>");
+        ctx.OpenScope();
+        if (pooled)
+        {
+            ctx.WriteLine(
+                $"var pool = new {className}.BufferPool(simdWidth);");
+            ctx.WriteLine("pool.Clear(_tid, 1);");
+        }
+        ctx.WriteLine($"var _m_kernelIndex = default({kidxType});");
+        ctx.WriteLine("_m_kernelIndex.Field0 = _grid;");
+        ctx.WriteLine("_m_kernelIndex.Field1 = _tid;");
+        ctx.WriteLine(
+            $"{className}.KernelEntryPoint({string.Join(", ", callArgs)});");
+        ctx.CloseScope();
+        ctx.WriteLine(");");
+        ctx.WriteLine("_threads[_t].Start();");
+        ctx.CloseScope(); // thread spawn loop
+        ctx.WriteLine(
+            "foreach (var _th in _threads) _th.Join();");
+        ctx.CloseScope(); // group loop
     }
 
     /// <summary>

@@ -51,6 +51,15 @@ sealed class CPUExpressionEmitter(
         _declaredSelectTemps = new();
 
     /// <summary>
+    /// Whether the entry point is emitted for cooperative group execution
+    /// (one real thread per group member). Set by
+    /// <see cref="CPUMethodEmitter"/>. In cooperative mode, warp
+    /// primitives route through the per-group <c>_ctx</c> context's
+    /// barrier-backed helpers instead of the SIMD-lane intrinsics.
+    /// </summary>
+    public bool Cooperative { get; set; }
+
+    /// <summary>
     /// Returns the broadcast temp name for the given value, applying
     /// overrides if available. Keying by the IR value's ID (not the
     /// result's pool slot name) ensures each call site gets a unique
@@ -1029,6 +1038,45 @@ sealed class CPUExpressionEmitter(
                 "Custom warp reduce operations must be lowered before codegen");
         var type = reduce.BasicValueType.GetArithmeticBasicValueType(false);
 
+        if (Cooperative)
+        {
+            // Real per-thread execution: reduce through the group
+            // context's barrier-backed warp helpers. Only lane 0 of the
+            // SIMD emulation is real — scalar operands pass through,
+            // vectorized ones take their first lane.
+            var coopArg = analysis.IsScalar(reduce.Variable)
+                ? variable
+                : $"{variable}[0]";
+            var coopMethod = op switch
+            {
+                BinaryArithmeticKind.Add => "WarpReduceAdd",
+                BinaryArithmeticKind.Mul => "WarpReduceMul",
+                BinaryArithmeticKind.Min => "WarpReduceMin",
+                BinaryArithmeticKind.Max => "WarpReduceMax",
+                BinaryArithmeticKind.And => "WarpReduceAnd",
+                BinaryArithmeticKind.Or => "WarpReduceOr",
+                BinaryArithmeticKind.Xor => "WarpReduceXor",
+                _ => throw new System.NotSupportedException(
+                    $"Warp reduce op {op} not supported cooperatively")
+            };
+            var coopConfig =
+                (CPULanguageConfiguration)context.LanguageConfig;
+            var coopElem = coopConfig.GetPrimitiveTypeName(
+                ((PrimitiveType)reduce.Type).BasicValueType);
+            if (analysis.IsScalar(reduce))
+            {
+                context.WriteLine(
+                    $"{result} = _ctx.{coopMethod}({coopArg}, _tid);");
+            }
+            else
+            {
+                context.WriteLine(
+                    $"CPUVectorIntrinsics.Broadcast<{coopElem}>" +
+                    $"({result}, _ctx.{coopMethod}({coopArg}, _tid));");
+            }
+            return;
+        }
+
         if (analysis.IsScalar(reduce.Variable))
         {
             var config = (CPULanguageConfiguration)context.LanguageConfig;
@@ -1059,6 +1107,55 @@ sealed class CPUExpressionEmitter(
             ?? throw new System.NotSupportedException(
                 "Custom warp scan operations must be lowered before codegen");
         var type = scan.BasicValueType.GetArithmeticBasicValueType(false);
+
+        if (Cooperative)
+        {
+            var coopArg = analysis.IsScalar(scan.Variable)
+                ? variable
+                : $"{variable}[0]";
+            var coopConfig =
+                (CPULanguageConfiguration)context.LanguageConfig;
+            var coopElem = coopConfig.GetPrimitiveTypeName(
+                ((PrimitiveType)scan.Type).BasicValueType);
+            var (coopOp, coopIdentity) = op switch
+            {
+                BinaryArithmeticKind.Add =>
+                    ("static (a, b) => a + b", "default"),
+                BinaryArithmeticKind.Mul =>
+                    ("static (a, b) => a * b", $"({coopElem})1"),
+                BinaryArithmeticKind.Min =>
+                    ($"static (a, b) => {coopElem}.Min(a, b)",
+                        $"{coopElem}.MaxValue"),
+                BinaryArithmeticKind.Max =>
+                    ($"static (a, b) => {coopElem}.Max(a, b)",
+                        $"{coopElem}.MinValue"),
+                BinaryArithmeticKind.And =>
+                    ("static (a, b) => a & b", $"~({coopElem})0"),
+                BinaryArithmeticKind.Or =>
+                    ("static (a, b) => a | b", "default"),
+                BinaryArithmeticKind.Xor =>
+                    ("static (a, b) => a ^ b", "default"),
+                _ => throw new System.NotSupportedException(
+                    $"Warp scan op {op} not supported cooperatively")
+            };
+            var inclusive = scan.Kind == WarpScanKind.Inclusive
+                ? "true"
+                : "false";
+            var coopCall =
+                $"_ctx.WarpScan<{coopElem}>({coopArg}, _tid, " +
+                $"{coopOp}, {coopIdentity}, {inclusive})";
+            if (analysis.IsScalar(scan))
+            {
+                context.WriteLine($"{result} = {coopCall};");
+            }
+            else
+            {
+                context.WriteLine(
+                    $"CPUVectorIntrinsics.Broadcast<{coopElem}>" +
+                    $"({result}, {coopCall});");
+            }
+            return;
+        }
 
         if (analysis.IsScalar(scan.Variable))
         {
@@ -1094,6 +1191,44 @@ sealed class CPUExpressionEmitter(
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var elemType = config.GetPrimitiveTypeName(
             ((PrimitiveType)shuffle.Type).BasicValueType);
+
+        if (Cooperative)
+        {
+            // Barrier-backed warp exchange: write this thread's value,
+            // sync the warp, read the origin lane's slot. Up/Down/Xor
+            // kinds derive the origin lane from this thread's lane.
+            var coopArg = analysis.IsScalar(shuffle.Variable)
+                ? variable
+                : $"{variable}[0]";
+            var laneExpr = "_tid - _tid / _ctx.WarpSize * _ctx.WarpSize";
+            var coopGenericOrigin = analysis.IsScalar(shuffle.Origin)
+                ? origin
+                : $"{origin}[0]";
+            var coopOrigin = shuffle.Kind switch
+            {
+                ShuffleKind.Generic => coopGenericOrigin,
+                ShuffleKind.Up => $"{laneExpr} - ({origin})",
+                ShuffleKind.Down => $"{laneExpr} + ({origin})",
+                ShuffleKind.Xor => $"{laneExpr} ^ ({origin})",
+                _ => throw new System.NotSupportedException(
+                    $"Shuffle kind {shuffle.Kind} not supported " +
+                    "cooperatively")
+            };
+            var coopCall =
+                $"_ctx.WarpShuffle<{elemType}>({coopArg}, " +
+                $"{coopOrigin}, _tid)";
+            if (analysis.IsScalar(shuffle))
+            {
+                context.WriteLine($"{result} = {coopCall};");
+            }
+            else
+            {
+                context.WriteLine(
+                    $"CPUVectorIntrinsics.Broadcast<{elemType}>" +
+                    $"({result}, {coopCall});");
+            }
+            return;
+        }
 
         if (analysis.IsScalar(shuffle.Origin))
         {

@@ -400,6 +400,17 @@ sealed class VerificationContext
                 }
             }
 
+            // Every predecessor must supply an operand — a phi with fewer
+            // sources than predecessors reads uninitialized storage for the
+            // missing edges downstream (e.g. "tmp_N = tmp_N" self-assigns).
+            if (phi.NumSources != block.Predecessors.Length)
+            {
+                AddError(
+                    $"Phi {phi.ToReferenceString()} in {blockRef} has " +
+                    $"{phi.NumSources} source(s) but the block has " +
+                    $"{block.Predecessors.Length} predecessor(s)");
+            }
+
             if (phi.Type is not null)
                 VerifyGeneration(phi.Type, $"phi {phi.ToReferenceString()} type");
         }

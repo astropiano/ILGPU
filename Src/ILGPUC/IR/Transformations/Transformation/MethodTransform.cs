@@ -493,9 +493,22 @@ sealed class MethodTransform :
                     if (argument is null) continue;
 
                     // Only add arguments whose type matches the phi type
-                    // (structural equality via Equals). Arguments with
-                    // divergent types are dropped — the phi may end up
-                    // with fewer arguments, which is valid.
+                    // (structural equality via Equals). Arguments whose
+                    // types diverge only in address space (e.g. an inlined
+                    // call producing a Global-space view where the phi was
+                    // declared Generic) are reconciled with a cast instead
+                    // of being dropped — dropping a predecessor's operand
+                    // leaves a malformed phi that reads uninitialized
+                    // storage downstream.
+                    if (!argument.Type.Equals(newPhiType)
+                        && argument.Type is AddressSpaceType
+                        && newPhiType is AddressSpaceType newPhiAddrType)
+                    {
+                        argument = blockTransform.CreateAddressSpaceCast(
+                            phiV.Location,
+                            argument,
+                            newPhiAddrType.AddressSpace);
+                    }
                     if (argument.Type.Equals(newPhiType))
                         phiBuilder.AddArgument(newSource, argument);
                 }

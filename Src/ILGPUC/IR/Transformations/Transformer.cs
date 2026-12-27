@@ -102,6 +102,8 @@ readonly record struct Transformer(ImmutableArray<TransformationProvider> Transf
         Module module)
     {
         var current = module;
+        var dumpEach = System.Environment.GetEnvironmentVariable("ILGPU_DUMP_EACH");
+        var dumpIndex = 0;
         foreach (var provider in Transformations)
         {
             var args = new TransformationArgs(
@@ -111,6 +113,16 @@ readonly record struct Transformer(ImmutableArray<TransformationProvider> Transf
             var transformation = provider(args);
             current = transformation?.Transform() ?? current;
             IRVerifier.Verify(current, transformation?.GetType().Name);
+            if (dumpEach is not null)
+            {
+                System.IO.Directory.CreateDirectory(dumpEach);
+                current.DumpToFile(
+                    System.IO.Path.Combine(
+                        dumpEach,
+                        $"{dumpIndex++:D2}_{transformation?.GetType().Name ?? "null"}.ir"),
+                    IRDumpMode.Normalized,
+                    point: IRDumpPoint.AfterGlobalOpt);
+            }
         }
 
         return current;

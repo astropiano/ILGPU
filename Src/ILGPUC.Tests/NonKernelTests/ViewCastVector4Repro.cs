@@ -155,6 +155,84 @@ public sealed class ViewCastVector4Repro(ITestOutputHelper output)
         }
     }
 
+    private static void KernelPair4Hoisted(
+        Index1D index, int inner, int columns, int blockSize, int columnStride,
+        ArrayView1D<float, Stride1D.Dense> input,
+        ArrayView1D<long, Stride1D.Dense> codePairs,
+        ArrayView1D<ushort, Stride1D.Dense> scales,
+        ArrayView1D<float, Stride1D.Dense> bias,
+        ArrayView1D<float, Stride1D.Dense> output)
+    {
+        var group = index.X / Warp.Dimension;
+        var lane = index.X - group * Warp.Dimension;
+        var column0 = group * 4;
+        var wordsPerBlock = blockSize / 8;
+        var blocksPerColumn = columnStride / blockSize;
+        var pairsPerColumn = columnStride >> 4;
+        var nbPairs = inner / blockSize * wordsPerBlock >> 1;
+        var pairBase = column0 * pairsPerColumn;
+        var has1 = column0 + 1 < columns;
+        var has2 = column0 + 2 < columns;
+        var has3 = column0 + 3 < columns;
+        var pbStep = 2 * Warp.Dimension / wordsPerBlock;
+        var pb0 = column0 * blocksPerColumn + lane * 2 / wordsPerBlock;
+        var pb1 = pb0 + blocksPerColumn;
+        var pb2 = pb1 + blocksPerColumn;
+        var pb3 = pb2 + blocksPerColumn;
+        var inputVec = input.BaseView.Cast<Vector4>();
+        var v0 = 0.0f;
+        var v1 = 0.0f;
+        var v2 = 0.0f;
+        var v3 = 0.0f;
+        for (var lp = lane; lp < nbPairs; lp += Warp.Dimension)
+        {
+            var pv = lp * 4;
+            var q0 = codePairs[pairBase + lp];
+            var q1 = has1 ? codePairs[pairBase + pairsPerColumn + lp] : 0L;
+            var q2 = has2 ? codePairs[pairBase + pairsPerColumn * 2 + lp] : 0L;
+            var q3 = has3 ? codePairs[pairBase + pairsPerColumn * 3 + lp] : 0L;
+            var a = inputVec[pv];
+            var c = inputVec[pv + 1];
+            var e = inputVec[pv + 2];
+            var g = inputVec[pv + 3];
+            var xs =
+                (a.X + a.Y + a.Z + a.W) + (c.X + c.Y + c.Z + c.W) +
+                (e.X + e.Y + e.Z + e.W) + (g.X + g.Y + g.Z + g.W);
+            var s0 = HalfExpand(scales[pb0]);
+            v0 += s0 * (DotQ4Dot(q0, a, c, e, g) - 8f * xs);
+            if (has1)
+            {
+                var s1 = HalfExpand(scales[pb1]);
+                v1 += s1 * (DotQ4Dot(q1, a, c, e, g) - 8f * xs);
+            }
+            if (has2)
+            {
+                var s2 = HalfExpand(scales[pb2]);
+                v2 += s2 * (DotQ4Dot(q2, a, c, e, g) - 8f * xs);
+            }
+            if (has3)
+            {
+                var s3 = HalfExpand(scales[pb3]);
+                v3 += s3 * (DotQ4Dot(q3, a, c, e, g) - 8f * xs);
+            }
+            pb0 += pbStep;
+            pb1 += pbStep;
+            pb2 += pbStep;
+            pb3 += pbStep;
+        }
+        v0 = Warp.AllReduce(v0, (a, b) => a + b);
+        v1 = Warp.AllReduce(v1, (a, b) => a + b);
+        v2 = Warp.AllReduce(v2, (a, b) => a + b);
+        v3 = Warp.AllReduce(v3, (a, b) => a + b);
+        if (lane == 0)
+        {
+            output[column0] = bias[column0] + v0;
+            if (has1) output[column0 + 1] = bias[column0 + 1] + v1;
+            if (has2) output[column0 + 2] = bias[column0 + 2] + v2;
+            if (has3) output[column0 + 3] = bias[column0 + 3] + v3;
+        }
+    }
+
     private void Run(string name, OptimizationLevel opt = OptimizationLevel.O1)
     {
         var helper = new CompilationHelper(BackendType.Metal);
@@ -173,4 +251,6 @@ public sealed class ViewCastVector4Repro(ITestOutputHelper output)
     [SkippableFact] public void Pair4Verbatim_Metal() => Run(nameof(KernelPair4Verbatim));
     [SkippableFact] public void Pair4VerbatimO0_Metal() => Run(nameof(KernelPair4Verbatim), OptimizationLevel.O0);
     [SkippableFact] public void Pair4VerbatimO2_Metal() => Run(nameof(KernelPair4Verbatim), OptimizationLevel.O2);
+    [SkippableFact] public void Pair4Hoisted_Metal() => Run(nameof(KernelPair4Hoisted));
+    [SkippableFact] public void Pair4HoistedO2_Metal() => Run(nameof(KernelPair4Hoisted), OptimizationLevel.O2);
 }

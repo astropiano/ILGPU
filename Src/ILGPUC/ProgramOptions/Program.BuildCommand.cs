@@ -112,6 +112,20 @@ sealed partial class Program
         };
 
         /// <summary>
+        /// Restricts real compilation to kernels whose name contains any of
+        /// the given substrings; non-matching kernels still get their stub
+        /// source so rewritten call sites compile (launching them throws).
+        /// </summary>
+        readonly Option<string[]> _kernelFilterOption = new("--kernel")
+        {
+            Description =
+                "Compile only kernels whose name contains any of the given " +
+                "substrings (repeatable). Non-matching kernels emit throwing " +
+                "stubs — iterating on a few kernels skips the full AOT pass.",
+            AllowMultipleArgumentsPerToken = true,
+        };
+
+        /// <summary>
         /// Pipeline stages at which to write normalized IR dump files to disk.
         /// </summary>
         readonly Option<IRDumpPoint[]> _dumpIRAtOption = new("--dump-ir-at")
@@ -196,6 +210,7 @@ sealed partial class Program
                 _compileOption,
                 _compilerServiceOption,
                 _parallelOption,
+                _kernelFilterOption,
                 _dumpIRAtOption,
                 _dumpIRDirOption,
                 _printIROption,
@@ -341,9 +356,21 @@ sealed partial class Program
                 return;
             }
 
+            var kernelPatterns = parseResult.GetValue(_kernelFilterOption);
+            Func<string, bool>? kernelFilter = kernelPatterns is { Length: > 0 }
+                ? name => kernelPatterns.Any(
+                    p => name.Contains(p, StringComparison.OrdinalIgnoreCase))
+                : null;
+            var compileCount = kernelFilter is null
+                ? analysis.UniqueKernels.Count
+                : analysis.UniqueKernels.Count(k => kernelFilter(k.KernelName));
+
             Console.WriteLine(
                 $"ILGPU build: Found {analysis.UniqueKernels.Count} " +
-                $"unique kernel(s), compiling for {backends.Length} backend(s)...");
+                $"unique kernel(s), compiling for {backends.Length} backend(s)..." +
+                (kernelFilter is null
+                    ? ""
+                    : $" (--kernel matches {compileCount}; the rest emit stubs)"));
 
             // Resolve IR dump settings
             IRDumpPoint dumpPoints = IRDumpPoint.None;
@@ -368,6 +395,7 @@ sealed partial class Program
                         compilerManager,
                         parallel,
                         dump,
+                        kernelFilter,
                         ct)
                     .ConfigureAwait(false);
 
@@ -402,6 +430,12 @@ sealed partial class Program
             foreach (var kernel in analysis.UniqueKernels)
             {
                 if (dispatchNames.Contains(kernel.KernelName))
+                    continue;
+
+                // Filtered-out kernels emit static-class stubs — they can't
+                // be instantiated for registration (a launch then fails
+                // kernel lookup, which is the intended "not compiled" path).
+                if (kernelFilter is not null && !kernelFilter(kernel.KernelName))
                     continue;
 
                 foreach (var backend in backends)

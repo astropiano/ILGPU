@@ -1301,9 +1301,16 @@ sealed class CPUMethodEmitter(
             // assignments (x = ...) instead of declarations (var x = ...).
             // Skip scalar PureValues — they should be inlined, not
             // assigned to variables (marking them breaks exit-block
-            // uses that expect inline resolution).
+            // uses that expect inline resolution). Also skip value kinds
+            // the declaration pass never declares (fused LEAs, index
+            // values, NewView-on-Global) — marking them would emit an
+            // undeclared variable name at their use sites.
             if (forceNeedsVariable && value.Type is not VoidType
-                && !(value is PureValue && analysis.IsScalar(value)))
+                && !(value is PureValue && analysis.IsScalar(value))
+                && !(value is LoadElementAddress lea && IsLeaFusable(lea))
+                && !(value is NewView nv && nv.Pointer is Global)
+                && value is not (GroupIndexValue or SubGroupIndexValue
+                    or SubGroupLaneIndexValue))
                 context.MarkNeedsVariable(value);
             EmitValue(value, analysis, expressionEmitter);
         }

@@ -350,7 +350,9 @@ sealed class CPUExpressionEmitter(
             };
             if (op is not null)
             {
-                context.WriteLine($"var {result} = {left} {op} {right};");
+                context.WriteLine(context.NeedsVariable(binary)
+                    ? $"{result} = {left} {op} {right};"
+                    : $"var {result} = {left} {op} {right};");
                 return;
             }
 
@@ -366,8 +368,9 @@ sealed class CPUExpressionEmitter(
             };
             if (scalarMethod is not null)
             {
-                context.WriteLine(
-                    $"var {result} = {scalarMethod}({left}, {right});");
+                context.WriteLine(context.NeedsVariable(binary)
+                    ? $"{result} = {scalarMethod}({left}, {right});"
+                    : $"var {result} = {scalarMethod}({left}, {right});");
                 return;
             }
 
@@ -535,12 +538,20 @@ sealed class CPUExpressionEmitter(
                 UnaryArithmeticKind.Log10 => $"Math.Log10({operand})",
                 UnaryArithmeticKind.Floor => $"Math.Floor({operand})",
                 UnaryArithmeticKind.Ceiling => $"Math.Ceiling({operand})",
-                UnaryArithmeticKind.Rcp => $"(1.0 / {operand})",
+                UnaryArithmeticKind.Rcp =>
+                    unary.Type is PrimitiveType ptRcp
+                        && ptRcp.BasicValueType == BasicValueType.Float64
+                        ? $"(1.0 / {operand})"
+                        : $"(1.0f / {operand})",
                 _ => null
             };
             if (expr != null)
             {
-                context.WriteLine($"var {result} = {expr};");
+                // Pre-declared scalars (used across regions) need an
+                // assignment, not a re-declaration.
+                context.WriteLine(context.NeedsVariable(unary)
+                    ? $"{result} = {expr};"
+                    : $"var {result} = {expr};");
                 return;
             }
             // Unknown kind — fall through to shared emitter via return false
@@ -644,7 +655,9 @@ sealed class CPUExpressionEmitter(
                 _ => throw new System.NotSupportedException(
                     $"Compare {compare.Kind} not supported")
             };
-            context.WriteLine($"var {result} = {left} {op} {right};");
+            context.WriteLine(context.NeedsVariable(compare)
+                ? $"{result} = {left} {op} {right};"
+                : $"var {result} = {left} {op} {right};");
             return;
         }
 
@@ -816,7 +829,9 @@ sealed class CPUExpressionEmitter(
         // loop without `var`.
         if (analysis.IsScalar(cast))
         {
-            context.WriteLine($"var {result} = {scalarHelper}({operand});");
+            context.WriteLine(context.NeedsVariable(cast)
+                ? $"{result} = {scalarHelper}({operand});"
+                : $"var {result} = {scalarHelper}({operand});");
             return;
         }
 
@@ -857,7 +872,9 @@ sealed class CPUExpressionEmitter(
         // loop without `var`.
         if (analysis.IsScalar(cast))
         {
-            context.WriteLine($"var {result} = {scalarHelper}({operand});");
+            context.WriteLine(context.NeedsVariable(cast)
+                ? $"{result} = {scalarHelper}({operand});"
+                : $"var {result} = {scalarHelper}({operand});");
             return;
         }
 
@@ -895,14 +912,16 @@ sealed class CPUExpressionEmitter(
                 // The IR source is signed but the C# type is unsigned
                 // (e.g., Int8→sbyte but the var is byte). Cast through
                 // the signed type to get proper sign extension.
-                context.WriteLine(
-                    $"var {result} = ({targetType})({signedSourceType})" +
-                    $"{operand};");
+                context.WriteLine(context.NeedsVariable(convert)
+                    ? $"{result} = ({targetType})({signedSourceType}){operand};"
+                    : $"var {result} = ({targetType})({signedSourceType})" +
+                      $"{operand};");
             }
             else
             {
-                context.WriteLine(
-                    $"var {result} = ({targetType}){operand};");
+                context.WriteLine(context.NeedsVariable(convert)
+                    ? $"{result} = ({targetType}){operand};"
+                    : $"var {result} = ({targetType}){operand};");
             }
         }
         else

@@ -1096,4 +1096,58 @@ sealed class CPUExpressionEmitter(
             $"{result} = CPUAtomicIntrinsics.{operation}(" +
             $"{target}, {value}, {ActiveMaskName});");
     }
+
+    /// <summary>
+    /// Emits a masked atomic compare-exchange operation (only active lanes
+    /// perform the operation).
+    /// </summary>
+    /// <remarks>
+    /// Both the value and compare operands must be per-lane spans for
+    /// <see cref="CPUAtomicIntrinsics.CompareExchange"/> — scalar operands
+    /// are broadcast into temporaries first, mirroring
+    /// <see cref="EmitAtomic"/>.
+    /// </remarks>
+    public void EmitAtomicCAS(AtomicCAS cas)
+    {
+        var valueType = ((PrimitiveType)cas.Value.Type).BasicValueType;
+        if (valueType is BasicValueType.Int8 or BasicValueType.Int16
+                       or BasicValueType.Float16)
+            throw new System.NotSupportedException(
+                $"Sub-word atomic operations ({valueType}) are not supported " +
+                $"on the CPU backend. Use 32-bit or wider types for atomics.");
+
+        var target = ResolveOperand(cas.Target);
+        var value = ResolveOperand(cas.Value);
+        var compare = ResolveOperand(cas.Compare);
+        var result = context.GetValueName(cas);
+
+        var config = (CPULanguageConfiguration)context.LanguageConfig;
+        var elemType = config.GetPrimitiveTypeName(valueType);
+
+        if (analysis.IsScalar(cas.Value))
+        {
+            var bcast = $"_atomic_val_{cas.Id}";
+            context.WriteLine(
+                $"var {bcast} = new {elemType}[SIMDWidth];");
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
+                $"{bcast}, {value});");
+            value = bcast;
+        }
+
+        if (analysis.IsScalar(cas.Compare))
+        {
+            var bcast = $"_atomic_cmp_{cas.Id}";
+            context.WriteLine(
+                $"var {bcast} = new {elemType}[SIMDWidth];");
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
+                $"{bcast}, {compare});");
+            compare = bcast;
+        }
+
+        context.WriteLine(
+            $"{result} = CPUAtomicIntrinsics.CompareExchange(" +
+            $"{target}, {value}, {compare}, {ActiveMaskName});");
+    }
 }

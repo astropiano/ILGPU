@@ -53,6 +53,26 @@ static class AtomicKernels
     }
 
     /// <summary>
+    /// Direct <see cref="Atomic.CompareExchange"/> call — exercises the
+    /// <c>Atomic_CompareExchange</c> frontend path, which is otherwise
+    /// unreachable (<see cref="Atomic.MakeAtomic{T}"/> lowers through
+    /// <c>LowerCustomAtomic</c> instead). Regression coverage for the
+    /// operand-order fix: the frontend previously fed the C#
+    /// <c>(compare, value)</c> pair positionally into
+    /// <c>CreateAtomicCAS(target, value, compare)</c>, swapping
+    /// expected/desired on every backend.
+    /// </summary>
+    public static void AtomicCompareExchangeKernel(
+        Index1D index,
+        ArrayView1D<int, Stride1D.Dense> data,
+        int compare,
+        int value)
+    {
+        if (index == 0)
+            Atomic.CompareExchange(ref data[0], compare, value);
+    }
+
+    /// <summary>
     /// Built-in <see cref="Atomic.Add"/> for <c>double</c>. Family B.1
     /// regression — exercises the Float64 atomic add path through the
     /// emitter on every backend that supports Float64 atomics

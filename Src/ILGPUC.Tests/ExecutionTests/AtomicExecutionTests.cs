@@ -57,4 +57,13 @@ public abstract class AtomicExecutionTests : ExecutionTestBase
             ["Kernels.AtomicExchangeKernel"],
             ["42"]);
     }
+
+    [SkippableFact]
+    public async Task AtomicCompareExchange_ProducesCorrectOutput()
+    {
+        await VerifyProgramOutputAsync(
+            "TestPrograms/Atomics/AtomicCompareExchange.cs",
+            ["Kernels.AtomicCompareExchangeKernel"],
+            ["5", "42", "42", "42"]);
+    }
 }

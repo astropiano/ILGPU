@@ -1167,6 +1167,10 @@ sealed class CPUMethodEmitter(
                 expressionEmitter.EmitAtomic(atomic);
                 break;
 
+            case AtomicCAS cas:
+                expressionEmitter.EmitAtomicCAS(cas);
+                break;
+
             case ConvertValue convert:
                 expressionEmitter.EmitConvert(convert);
                 break;

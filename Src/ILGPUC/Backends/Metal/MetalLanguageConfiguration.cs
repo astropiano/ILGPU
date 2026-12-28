@@ -84,10 +84,28 @@ sealed class MetalLanguageConfiguration : LanguageConfiguration
         };
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Also emits the <c>ilgpu_atomic_cas</c> helpers used by
+    /// <see cref="MetalIntrinsicEmitter.EmitAtomicCAS"/>:
+    /// <c>atomic_compare_exchange_weak_explicit</c> returns <c>bool</c> and
+    /// writes the observed value into <c>*expected</c>, so a free function
+    /// is needed to satisfy the IR's old-value return semantics while
+    /// accepting arbitrary compare expressions.
+    /// </remarks>
     public override IEnumerable<string> GetHeaderIncludes()
     {
         yield return "#include <metal_stdlib>";
         yield return "using namespace metal;";
+        yield return "template <typename T> inline T ilgpu_atomic_cas(" +
+            "device atomic<T>* obj, T expected, T desired) {" +
+            " atomic_compare_exchange_weak_explicit(obj, &expected," +
+            " desired, memory_order_relaxed, memory_order_relaxed);" +
+            " return expected; }";
+        yield return "template <typename T> inline T ilgpu_atomic_cas(" +
+            "threadgroup atomic<T>* obj, T expected, T desired) {" +
+            " atomic_compare_exchange_weak_explicit(obj, &expected," +
+            " desired, memory_order_relaxed, memory_order_relaxed);" +
+            " return expected; }";
     }
 
     /// <inheritdoc/>

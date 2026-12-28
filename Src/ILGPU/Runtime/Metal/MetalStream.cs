@@ -36,6 +36,16 @@ public sealed class MetalStream : AcceleratorStream
     private IntPtr _lastCommandBuffer;
 
     /// <summary>
+    /// Probe buffers retained for per-buffer GPU-time logging — every
+    /// committed buffer lands here (in submission order) and is logged +
+    /// released at the next <see cref="Synchronize"/>. Probe-only;
+    /// <see cref="_gpuTimeProbe"/> gates both ends.
+    /// </summary>
+    private readonly System.Collections.Generic.Queue<(long Seq, IntPtr Buffer)>
+        _gpuTimeBuffers = new();
+    private long _gpuTimeSeq;
+
+    /// <summary>
     /// The open command buffer accumulating kernel launches while a batch
     /// scope is active. Created on first launch, committed when the outermost
     /// batch ends or a synchronization point flushes it.
@@ -234,6 +244,11 @@ public sealed class MetalStream : AcceleratorStream
             MetalAPI.Retain(commandBuffer);
             _lastCommandBuffer = commandBuffer;
             CommitSequence++;
+            if (_gpuTimeProbe)
+            {
+                MetalAPI.Retain(commandBuffer);
+                _gpuTimeBuffers.Enqueue((_gpuTimeSeq++, commandBuffer));
+            }
         }
 
         MetalAPI.Commit(commandBuffer);
@@ -282,6 +297,13 @@ public sealed class MetalStream : AcceleratorStream
                 LogGpuTime(_lastCommandBuffer);
                 MetalAPI.Release(_lastCommandBuffer);
                 _lastCommandBuffer = IntPtr.Zero;
+            }
+            while (_gpuTimeBuffers.Count > 0)
+            {
+                var (seq, buffer) = _gpuTimeBuffers.Dequeue();
+                Console.Error.WriteLine(
+                    $"AXN_GPU_TIME buf={seq} ms={MetalAPI.GpuTimeSeconds(buffer) * 1000.0:F3}");
+                MetalAPI.Release(buffer);
             }
         }
     }

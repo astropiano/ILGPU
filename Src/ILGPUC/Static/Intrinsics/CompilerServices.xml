@@ -8,6 +8,14 @@
         <Generators Target="Frontend.Intrinsic.Intrinsics">
             <Generator Name="As" Target="Unsafe_As" />
             <Generator Name="Add" Target="Unsafe_Add" />
+            <Generator Name="AsRef" Target="Unsafe_As" />
+            <Generator Name="SkipInit" Target="Unsafe_SkipInit" />
+            <Generator Name="BitCast" Target="Unsafe_BitCast" />
+        </Generators>
+    </Type>
+    <Type Name="System.ThrowHelper">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="ThrowNotSupportedException" Target="ThrowHelper_ThrowNotSupportedException" />
         </Generators>
     </Type>
 </Intrinsics>

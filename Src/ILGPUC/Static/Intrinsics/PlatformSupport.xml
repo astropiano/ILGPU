@@ -142,6 +142,51 @@
             </Remap>
         </Remapping>
     </Type>
+    <Type Name="System.Numerics.Vector">
+        <Remapping>
+            <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Numerics.Vector<T>">
+        <Remapping>
+            <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector64<T>">
+        <Remapping>
+            <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector128">
+        <Remapping>
+            <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector128<T>">
+        <Remapping>
+            <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector256">
+        <Remapping>
+            <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector256<T>">
+        <Remapping>
+            <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector512">
+        <Remapping>
+            <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector512<T>">
+        <Remapping>
+            <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
+        </Remapping>
+    </Type>
     <Type Name="ILGPU.Runtime.Accelerator">
         <Generators Target="Frontend.Intrinsic.Intrinsics">
             <Generator Name="get_CurrentType" Target="Accelerator_CurrentType" />

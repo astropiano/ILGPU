@@ -46,6 +46,14 @@ static class PlatformSupport
     public static bool Wasm => false;
 
     /// <summary>
+    /// Returns true: <c>System.Numerics</c>/<c>System.Runtime.Intrinsics</c>
+    /// vector types (<c>Vector4</c>, <c>Vector64/128&lt;T&gt;</c>, ...) are
+    /// scalarized into plain field arithmetic on every device backend, so
+    /// their <c>IsSupported</c> guards always hold in kernel code.
+    /// </summary>
+    public static bool Vector => true;
+
+    /// <summary>
     /// Creates a <see cref="System.Numerics.Vector4"/> from its components
     /// without dispatching through <c>Vector128.Create</c> — its BCL body
     /// branches on <c>AdvSimd.IsSupported</c>-style JIT intrinsics (self-

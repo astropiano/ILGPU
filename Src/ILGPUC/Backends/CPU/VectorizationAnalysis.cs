@@ -161,7 +161,11 @@ sealed class VectorizationAnalysis
         SubGroupDimensionValue or
         SubGroupIndexValue or
         PrimitiveValue or
-        NullValue;
+        NullValue or
+        // Globals are module-level uniform storage — every lane refers to
+        // the same allocation; per-lane variation happens through offsets
+        // into it, never through the view itself.
+        Global;
 
     /// <summary>
     /// Performs the vectorization analysis.

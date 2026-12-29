@@ -147,12 +147,12 @@
             <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
         </Remapping>
     </Type>
-    <Type Name="System.Numerics.Vector<T>">
+    <Type Name="System.Numerics.Vector&lt;T&gt;">
         <Remapping>
             <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
         </Remapping>
     </Type>
-    <Type Name="System.Runtime.Intrinsics.Vector64<T>">
+    <Type Name="System.Runtime.Intrinsics.Vector64&lt;T&gt;">
         <Remapping>
             <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
         </Remapping>
@@ -162,7 +162,7 @@
             <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
         </Remapping>
     </Type>
-    <Type Name="System.Runtime.Intrinsics.Vector128<T>">
+    <Type Name="System.Runtime.Intrinsics.Vector128&lt;T&gt;">
         <Remapping>
             <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
         </Remapping>
@@ -172,7 +172,7 @@
             <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
         </Remapping>
     </Type>
-    <Type Name="System.Runtime.Intrinsics.Vector256<T>">
+    <Type Name="System.Runtime.Intrinsics.Vector256&lt;T&gt;">
         <Remapping>
             <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
         </Remapping>
@@ -182,7 +182,7 @@
             <Remap Kind="Property" Name="IsHardwareAccelerated" Target="PlatformSupport.Vector" />
         </Remapping>
     </Type>
-    <Type Name="System.Runtime.Intrinsics.Vector512<T>">
+    <Type Name="System.Runtime.Intrinsics.Vector512&lt;T&gt;">
         <Remapping>
             <Remap Kind="Property" Name="IsSupported" Target="PlatformSupport.Vector" />
         </Remapping>

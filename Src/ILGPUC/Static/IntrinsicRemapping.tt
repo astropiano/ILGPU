@@ -49,7 +49,7 @@ partial class Intrinsics
         static void Add(MethodBase source, MethodBase target) =>
             _remappings.Add((source.Module, source.MetadataToken), target);
 
-        var type = typeof(<#= type.ManagedTypeName #>);
+        var type = <#= type.SourceTypeExpression #>;
 <#          foreach (var remap in type.Remapping) { #>
 <#              var (targetTypeName, targetMethodName) = remap.GetTarget(); #>
 <#              foreach (var specialization in remap.GetSpecializations()) { #>

@@ -158,7 +158,9 @@ abstract class LanguageConfiguration
         if (float.IsNaN(value)) return "NAN";
         if (float.IsPositiveInfinity(value)) return "INFINITY";
         if (float.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) + "f";
+        var s = value.ToString("G9", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s + "f";
     }
 
     /// <summary>
@@ -170,7 +172,9 @@ abstract class LanguageConfiguration
         if (double.IsNaN(value)) return "NAN";
         if (double.IsPositiveInfinity(value)) return "INFINITY";
         if (double.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+        var s = value.ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s;
     }
 
     /// <summary>

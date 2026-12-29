@@ -79,7 +79,9 @@ sealed class CPULanguageConfiguration(int vectorWidth) : LanguageConfiguration
         if (float.IsNaN(value)) return "float.NaN";
         if (float.IsPositiveInfinity(value)) return "float.PositiveInfinity";
         if (float.IsNegativeInfinity(value)) return "float.NegativeInfinity";
-        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) + "f";
+        var s = value.ToString("G9", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s + "f";
     }
 
     /// <inheritdoc/>
@@ -88,7 +90,9 @@ sealed class CPULanguageConfiguration(int vectorWidth) : LanguageConfiguration
         if (double.IsNaN(value)) return "double.NaN";
         if (double.IsPositiveInfinity(value)) return "double.PositiveInfinity";
         if (double.IsNegativeInfinity(value)) return "double.NegativeInfinity";
-        return value.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+        var s = value.ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s;
     }
 
     /// <inheritdoc/>

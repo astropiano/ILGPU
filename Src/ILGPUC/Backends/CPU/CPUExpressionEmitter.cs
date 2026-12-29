@@ -926,11 +926,30 @@ sealed class CPUExpressionEmitter(
         }
         else
         {
-            var sourceType = config.GetPrimitiveTypeName(
+            // The IR tracks signedness via convert flags, but per-lane
+            // storage is keyed by the (signed) basic value type — bridge
+            // the gap with a reinterpret cast of the span when the
+            // semantic and storage element types differ.
+            var sourceType = config.GetPrimitiveTypeName(convert.SourceType);
+            var sourceStorageType = config.GetPrimitiveTypeName(
                 ((PrimitiveType)convert.Value.Type).BasicValueType);
+            var resultStorageType = config.GetPrimitiveTypeName(
+                ((PrimitiveType)convert.Type).BasicValueType);
+
+            var srcExpr = sourceType == sourceStorageType
+                ? operand
+                : $"System.Runtime.InteropServices.MemoryMarshal" +
+                  $".Cast<{sourceStorageType}, {sourceType}>" +
+                  $"((Span<{sourceStorageType}>){operand})";
+            var dstExpr = targetType == resultStorageType
+                ? result
+                : $"System.Runtime.InteropServices.MemoryMarshal" +
+                  $".Cast<{resultStorageType}, {targetType}>" +
+                  $"((Span<{resultStorageType}>){result})";
+
             context.WriteLine(
                 $"CPUMathIntrinsics.Convert<{sourceType}, {targetType}>(" +
-                $"{result}, {operand});");
+                $"{dstExpr}, {srcExpr});");
         }
     }
 

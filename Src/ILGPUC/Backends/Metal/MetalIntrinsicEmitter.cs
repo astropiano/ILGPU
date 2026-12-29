@@ -266,6 +266,10 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
             ArithmeticBasicValueType.Int64 => "atomic_ulong",
             ArithmeticBasicValueType.Int8 => "atomic_char",
             ArithmeticBasicValueType.Int16 => "atomic_short",
+            // Metal 2.0+: device-space atomic_float supports fetch_add,
+            // fetch_min/max, exchange and CAS. Not available in
+            // threadgroup space — device-only in practice.
+            ArithmeticBasicValueType.Float32 => "atomic_float",
             _ => throw new NotSupportedException(
                 $"Atomic operations not supported for type {type}")
         };

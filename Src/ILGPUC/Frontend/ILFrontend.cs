@@ -802,11 +802,18 @@ sealed class ILFrontend
                 codeGenerator.GenerateCode();
                 methodBuilder.Seal();
             }
-            catch (Exception) when (!isEntryPoint)
+            catch (Exception ex) when (!isEntryPoint)
             {
                 // Transitively called methods may use types unsupported in GPU IR
                 // or hit other compilation issues. Mark them as external and
                 // continue.
+                if (Environment.GetEnvironmentVariable(
+                        "ILGPU_FRONTEND_ERRORS") == "1")
+                {
+                    Console.Error.WriteLine(
+                        $"[ILGPU] marking external after codegen failure: " +
+                        $"{method}\n{ex}");
+                }
                 methodBuilder.Method.AddFlags(MethodFlags.External);
             }
         }

@@ -110,7 +110,10 @@ public class IntrinsicTypeDefinition
     public bool HasImplementations => Backends.Implementations.Length > 0;
 
     [XmlIgnore]
-    public string FunctionName => Name.Replace(".", "_").Replace("<T>", "");
+    public string FunctionName => Name.Replace(".", "_")
+        .Replace("<", "_Of_")
+        .Replace(",", "_")
+        .Replace(">", "");
 
     [XmlIgnore]
     public string CommentName => Name.Replace("<T>", "{T}");

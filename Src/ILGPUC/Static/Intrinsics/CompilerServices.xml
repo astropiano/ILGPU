@@ -8,6 +8,9 @@
         <Generators Target="Frontend.Intrinsic.Intrinsics">
             <Generator Name="As" Target="Unsafe_As" />
             <Generator Name="Add" Target="Unsafe_Add" />
+            <Generator Name="SkipInit" Target="Unsafe_SkipInit" />
+            <Generator Name="AsRef" Target="Unsafe_AsRef" />
+            <Generator Name="BitCast" Target="Unsafe_BitCast" />
         </Generators>
     </Type>
 </Intrinsics>

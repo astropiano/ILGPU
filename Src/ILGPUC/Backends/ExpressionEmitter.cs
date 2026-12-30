@@ -1040,7 +1040,19 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         {
             var subTypeName = typeEmitter.GetTypeName(subStruct);
             var sb = new StringBuilder();
-            if (context.LanguageConfig.UsesCStyleStructLiterals)
+            if (context.LanguageConfig.UsesCxxBraceStructLiterals)
+            {
+                sb.Append($"{subTypeName}{{ ");
+                for (int i = 0; i < getField.FieldSpan.Span; i++)
+                {
+                    if (i > 0) sb.Append(", ");
+                    var srcName = StructureType.GetFieldName(
+                        getField.FieldSpan.Index + i);
+                    sb.Append($"{target}.{srcName}");
+                }
+                sb.Append(" }");
+            }
+            else if (context.LanguageConfig.UsesCStyleStructLiterals)
             {
                 sb.Append($"({subTypeName}){{ ");
                 for (int i = 0; i < getField.FieldSpan.Span; i++)
@@ -1119,7 +1131,19 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         var sb = new StringBuilder();
         var typeName = typeEmitter.GetTypeName(structure.Type);
 
-        if (context.LanguageConfig.UsesCStyleStructLiterals)
+        if (context.LanguageConfig.UsesCxxBraceStructLiterals)
+        {
+            // C++ aggregate brace-init: TypeName{ val0, val1, ... }
+            sb.Append($"{typeName}{{ ");
+            for (int i = 0; i < structure.Count; i++)
+            {
+                if (i > 0)
+                    sb.Append(", ");
+                sb.Append(Emit(structure.Values[i]).Text);
+            }
+            sb.Append(" }");
+        }
+        else if (context.LanguageConfig.UsesCStyleStructLiterals)
         {
             // C-style compound literal: (TypeName){ val0, val1, ... }
             sb.Append($"({typeName}){{ ");

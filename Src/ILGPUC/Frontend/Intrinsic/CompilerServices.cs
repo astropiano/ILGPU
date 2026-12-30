@@ -118,4 +118,43 @@ partial class Intrinsics
         return context.Builder.CreateLoadElementAddress(
             location, source, offset);
     }
+
+    /// <summary>
+    /// Handles <c>System.Runtime.CompilerServices.Unsafe.SkipInit&lt;T&gt;(
+    /// ref T value)</c> as a no-op. The BCL body allocates a
+    /// <c>PlatformNotSupportedException</c> on a guard path which the
+    /// frontend rejects — the call then survives as a dangling reference.
+    /// </summary>
+    private static Value? Unsafe_SkipInit(ref InvocationContext context) =>
+        context.Builder.UndefinedValue;
+
+    /// <summary>
+    /// Handles <c>System.Runtime.CompilerServices.Unsafe.AsRef&lt;T&gt;(
+    /// in T source)</c> — an identity pointer cast dropping the read-only
+    /// qualifier. The BCL body contains unsupported exception IL.
+    /// </summary>
+    private static Value? Unsafe_AsRef(ref InvocationContext context) =>
+        context[0];
+
+    /// <summary>
+    /// Handles <c>System.Runtime.CompilerServices.Unsafe.BitCast&lt;TFrom,
+    /// TTo&gt;(TFrom source)</c> — a same-size reinterpret. Lowered to a
+    /// local spill + pointer punned reload; the BCL body inspects
+    /// <see cref="Type"/> metadata which the frontend rejects.
+    /// </summary>
+    private static Value? Unsafe_BitCast(ref InvocationContext context)
+    {
+        var builder = context.Builder;
+        var location = context.Location;
+        var source = context[0];
+        var targetType = context.ModuleBuilder.CreateType(
+            context.Method.GetReturnType());
+        if (source.Type.Equals(targetType))
+            return source;
+
+        var slot = builder.CreateAlloca(location, source.Type);
+        builder.CreateStore(location, slot, source);
+        var punned = builder.CreatePointerCast(location, slot, targetType);
+        return builder.CreateLoad(location, punned);
+    }
 }

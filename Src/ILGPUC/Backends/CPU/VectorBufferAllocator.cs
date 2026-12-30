@@ -46,6 +46,10 @@ sealed record BufferPoolMetadata(
 /// </summary>
 sealed class VectorBufferAllocator
 {
+    private static readonly bool DebugPool =
+        !string.IsNullOrEmpty(
+            System.Environment.GetEnvironmentVariable("ILGPU_DEBUG_POOL"));
+
     private readonly Method _method;
     private readonly CodePlacement _codePlacement;
     private readonly VectorizationAnalysis _analysis;
@@ -71,40 +75,110 @@ sealed class VectorBufferAllocator
     /// </summary>
     public BufferPoolMetadata Allocate()
     {
+        if (DebugPool)
+            System.Console.Error.WriteLine($"Pool: {_method.Name}");
+
         // Step 1: Build a linear position map for all values
-        var positionMap = BuildPositionMap();
+        var (positionMap, blockMap) = BuildPositionMap();
 
         // Step 2: Compute live intervals for vector buffer values
         int maxPosition = positionMap.Count > 0
             ? positionMap.Values.Max() : 0;
-        var intervals = ComputeLiveIntervals(positionMap, maxPosition);
+        var intervals = ComputeLiveIntervals(
+            positionMap, blockMap, maxPosition);
 
         // Step 3: Group by element type and run linear-scan allocation
         return LinearScanAllocate(intervals);
     }
 
     /// <summary>
-    /// Assigns a sequential position number to every value by iterating blocks
-    /// in reverse post order.
+    /// Assigns a sequential position number to every value by walking the
+    /// reconstructed control-flow structure in emission order — the same
+    /// order <see cref="CPUMethodEmitter"/> writes the generated code.
+    /// This matters because <see cref="Method.Blocks"/> order can place a
+    /// loop's exit block before its body blocks, while the emitter writes
+    /// the body inside the loop statement and the exit afterwards; liveness
+    /// intervals computed from the wrong order allow pool slots to be
+    /// reused while still live.
     /// </summary>
-    private Dictionary<Value, int> BuildPositionMap()
+    private (Dictionary<Value, int> Positions, Dictionary<Value, BasicBlock> Blocks)
+        BuildPositionMap()
     {
-        var map = new Dictionary<Value, int>();
-        int pos = 0;
+        var builder = new PositionMapBuilder(_codePlacement);
+        var structure = ControlFlowReconstructor.Reconstruct(_method);
+        builder.WalkStructure(structure, skip: null);
+        return (builder.Positions, builder.Blocks);
+    }
 
-        foreach (var block in _method.Blocks)
+    /// <summary>
+    /// Assigns positions to a block's values in placement order; values
+    /// already positioned (a loop header's epilogue re-emission) keep
+    /// their first-emission position.
+    /// </summary>
+    private sealed class PositionMapBuilder(CodePlacement placement)
+    {
+        public Dictionary<Value, int> Positions { get; } = new();
+        public Dictionary<Value, BasicBlock> Blocks { get; } = new();
+        private int _pos;
+
+        private void AssignBlock(BasicBlock block)
         {
-            if (!_codePlacement.TryGetPlacedBlock(block, out var placedBlock))
-                continue;
+            if (!placement.TryGetPlacedBlock(block, out var placedBlock))
+                return;
 
             for (int j = 0; j < placedBlock.Count; j++)
             {
                 var value = placedBlock[j];
-                map[value] = pos++;
+                // A while/for loop header's values are emitted twice
+                // (prologue and per-iteration epilogue); the first
+                // emission determines the position.
+                if (Positions.ContainsKey(value))
+                    continue;
+                Positions[value] = _pos++;
+                Blocks[value] = block;
             }
         }
 
-        return map;
+        public void WalkStructure(
+            ControlFlowStructure structure, BasicBlock? skip)
+        {
+            foreach (var element in structure.Elements)
+            {
+                switch (element)
+                {
+                    case BasicBlock block:
+                        if (block != skip)
+                            AssignBlock(block);
+                        break;
+                    case IfStatement ifStmt:
+                        WalkStructure(ifStmt.TrueBranch, null);
+                        WalkStructure(ifStmt.FalseBranch, null);
+                        break;
+                    case WhileLoop or ForLoop:
+                        var loop = (LoopStatement)element;
+                        var header = loop.Loop.Headers[0];
+                        // Prologue emission of the header, then the body
+                        // (which lists the header as its first element —
+                        // the emitter skips it there).
+                        AssignBlock(header);
+                        WalkStructure(loop.Body, header);
+                        break;
+                    case DoWhileLoop doWhile:
+                        // The header is emitted inside the do-while body.
+                        WalkStructure(doWhile.Body, null);
+                        break;
+                    case SwitchStatement switchStmt:
+                        foreach (var (_, body) in switchStmt.Cases)
+                            WalkStructure(body, null);
+                        WalkStructure(switchStmt.DefaultCase, null);
+                        break;
+                    case UnstructuredRegion region:
+                        foreach (var regionBlock in region.Blocks)
+                            AssignBlock(regionBlock);
+                        break;
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -123,6 +197,7 @@ sealed class VectorBufferAllocator
     /// </summary>
     private List<LiveInterval> ComputeLiveIntervals(
         Dictionary<Value, int> positionMap,
+        Dictionary<Value, BasicBlock> blockMap,
         int maxPosition)
     {
         var intervals = new List<LiveInterval>();
@@ -135,6 +210,14 @@ sealed class VectorBufferAllocator
         for (int li = 0; li < loops.Count; li++)
         {
             var loop = loops[li];
+            if (DebugPool)
+            {
+                var names = new System.Text.StringBuilder();
+                foreach (var member in loop.AllMembers)
+                    names.Append(member.Name).Append(", ");
+                System.Console.Error.WriteLine(
+                    $"  loop {li}: {loop.AllMembers.Count} members [{names}]");
+            }
             int loopEnd = 0;
             foreach (var member in loop.AllMembers)
             {
@@ -173,7 +256,8 @@ sealed class VectorBufferAllocator
 
                 int defPos = positionMap[value];
                 int lastUse = ComputeLastUse(
-                    value, positionMap, defPos, maxPosition, loopLastPos);
+                    value, positionMap, blockMap,
+                    defPos, maxPosition, loopLastPos);
 
                 // For loop-carried phi values (multi-argument phis): extend
                 // both start and end to cover the entire method. The
@@ -334,11 +418,15 @@ sealed class VectorBufferAllocator
     private static int ComputeLastUse(
         Value value,
         Dictionary<Value, int> positionMap,
+        Dictionary<Value, BasicBlock> blockMap,
         int defPos,
         int maxPosition,
         Dictionary<BasicBlock, int> loopLastPos)
     {
         int lastUse = defPos;
+
+        if (DebugPool)
+            System.Console.Error.WriteLine($"    value {value}");
 
         foreach (var use in value.Uses)
         {
@@ -438,9 +526,21 @@ sealed class VectorBufferAllocator
         // spans more than one block.
         foreach (var use in value.Uses)
         {
-            // Find the block containing the use by walking
-            // transitive users until we find a BasicBlockValue.
-            BasicBlock? useBlock = FindUseBlock(use.Target, 4);
+            // Find the block containing the use: positioned values know
+            // their placed block directly; unpositioned pure values are
+            // followed transitively until a positioned or basic-block
+            // value is found (bounded depth guards phi back-edge cycles).
+            BasicBlock? useBlock =
+                blockMap.TryGetValue(use.Target, out var placedBlock)
+                    ? placedBlock
+                    : FindUseBlock(use.Target, blockMap, 6);
+
+            if (DebugPool)
+                System.Console.Error.WriteLine(
+                    $"    use {use.Target} block={(useBlock?.Name ?? "null")} " +
+                    $"loopEnd={(useBlock != null && loopLastPos.TryGetValue(useBlock, out var le) ? le.ToString() : "miss")} " +
+                    $"pos={(positionMap.TryGetValue(use.Target, out var pp) ? pp : -1)}");
+
             if (useBlock is null) continue;
 
             if (loopLastPos.TryGetValue(useBlock, out int loopEnd)
@@ -491,13 +591,17 @@ sealed class VectorBufferAllocator
     /// <summary>
     /// Walks transitive users to find the BasicBlock containing a value.
     /// </summary>
-    private static BasicBlock? FindUseBlock(Value value, int depth)
+    private static BasicBlock? FindUseBlock(
+        Value value,
+        Dictionary<Value, BasicBlock> blockMap,
+        int depth)
     {
         if (depth <= 0) return null;
+        if (blockMap.TryGetValue(value, out var placed)) return placed;
         if (value is BasicBlockValue bbv) return bbv.BasicBlock;
         foreach (var u in value.Uses)
         {
-            var block = FindUseBlock(u.Target, depth - 1);
+            var block = FindUseBlock(u.Target, blockMap, depth - 1);
             if (block != null) return block;
         }
         return null;
@@ -557,6 +661,13 @@ sealed class VectorBufferAllocator
                     valueAssignments[interval.Value] = poolName;
                 if (interval.BroadcastName != null)
                     broadcastAssignments[interval.BroadcastName] = poolName;
+
+                if (DebugPool)
+                {
+                    System.Console.Error.WriteLine(
+                        $"  {poolName} <- [{interval.Start}..{interval.End}] " +
+                        $"{interval.Value?.ToString() ?? interval.BroadcastName}");
+                }
             }
         }
 

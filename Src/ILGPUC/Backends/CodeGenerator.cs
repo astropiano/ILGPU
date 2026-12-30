@@ -49,6 +49,13 @@ readonly record struct LauncherGenerationResult(
 /// launches that expose a GridIndex/GroupIndex struct). <see langword="null"/>
 /// when the entry point receives a scalar index or no index at all.
 /// </param>
+/// <param name="CooperativeLaunch">
+/// Whether the entry point requires cooperative group execution (real
+/// per-thread scheduling with working barriers, shared memory, and warp
+/// primitives). Set by the CPU backend for grouped
+/// <c>KernelIndex</c> kernels whose group semantics cannot be modeled by
+/// the default single-threaded lane emulation.
+/// </param>
 readonly record struct CodeGenerationResult(
     string SourceCode,
     string EntryPointName,
@@ -56,7 +63,8 @@ readonly record struct CodeGenerationResult(
     BufferPoolMetadata? BufferPool = null,
     string? KernelClassName = null,
     string[]? EntryPointParamTypeNames = null,
-    string? EntryPointIndexTypeName = null);
+    string? EntryPointIndexTypeName = null,
+    bool CooperativeLaunch = false);
 
 /// <summary>
 /// Abstract base class for generating source code from ILGPU IR.

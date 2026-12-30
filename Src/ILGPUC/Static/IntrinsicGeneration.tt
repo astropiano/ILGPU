@@ -49,7 +49,7 @@ partial class Intrinsics
             _generators.Add((source.Module, source.MetadataToken), target);
 
         var sourceMethods = new MethodLookup(
-            typeof(<#= type.ManagedTypeName #>),
+            <#= type.SourceTypeExpression #>,
             GeneratorBindingFlags);
         var targetType = typeof(<#= type.Generation.Target #>);
 <#          foreach (var generator in type.Generation.Generators) { #>

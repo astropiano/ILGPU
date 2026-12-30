@@ -328,6 +328,16 @@ public static class CPUVectorIntrinsics
         return res;
     }
 
+    /// <summary>
+    /// Computes the logical NOT of a mask into a pre-allocated target.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void NotMask(Span<bool> target, ReadOnlySpan<bool> a)
+    {
+        for (int i = 0; i < target.Length; i++)
+            target[i] = !a[i];
+    }
+
     #endregion
 
     #region Warp Reduce Operations (masked)

@@ -72,6 +72,30 @@ sealed class CPULanguageConfiguration(int vectorWidth) : LanguageConfiguration
         "default";
 
     /// <inheritdoc/>
+    /// <remarks>C# has no <c>NAN</c>/<c>INFINITY</c> macros — use the
+    /// <see cref="float"/>/<see cref="double"/> constant fields.</remarks>
+    public override string FormatFloatConstant(float value)
+    {
+        if (float.IsNaN(value)) return "float.NaN";
+        if (float.IsPositiveInfinity(value)) return "float.PositiveInfinity";
+        if (float.IsNegativeInfinity(value)) return "float.NegativeInfinity";
+        var s = value.ToString("G9", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s + "f";
+    }
+
+    /// <inheritdoc/>
+    public override string FormatDoubleConstant(double value)
+    {
+        if (double.IsNaN(value)) return "double.NaN";
+        if (double.IsPositiveInfinity(value)) return "double.PositiveInfinity";
+        if (double.IsNegativeInfinity(value)) return "double.NegativeInfinity";
+        var s = value.ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s;
+    }
+
+    /// <inheritdoc/>
     public override string ViewLengthFieldName => "Length";
 
     /// <summary>

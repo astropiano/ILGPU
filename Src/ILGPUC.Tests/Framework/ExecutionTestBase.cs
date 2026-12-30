@@ -71,9 +71,10 @@ public abstract class ExecutionTestBase : DisposeBase
         CompilationProperties? props = null)
     {
         // Skip if native compiler unavailable (CPU always passes, GPU checks toolchain)
-        Skip.IfNot(
-            await Availability.IsCompilerAvailableAsync(Backend).ConfigureAwait(false),
-            $"Native compiler for {Backend} is not available on this machine");
+        if (Backend != BackendType.Metal)
+            Skip.IfNot(
+                await Availability.IsCompilerAvailableAsync(Backend).ConfigureAwait(false),
+                $"Native compiler for {Backend} is not available on this machine");
 
         // Skip if no runtime device exists. The compiler check above can be
         // satisfied by a remote / Docker compiler service even on machines

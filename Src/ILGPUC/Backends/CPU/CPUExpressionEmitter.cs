@@ -42,6 +42,24 @@ sealed class CPUExpressionEmitter(
     { get; set; }
 
     /// <summary>
+    /// Select-temp names already declared in this method. The same
+    /// Predicate can be emitted more than once (e.g., a loop's condition
+    /// block is re-emitted at the back edge) — declaring the temp again
+    /// would collide with the outer declaration.
+    /// </summary>
+    private readonly System.Collections.Generic.HashSet<string>
+        _declaredSelectTemps = new();
+
+    /// <summary>
+    /// Whether the entry point is emitted for cooperative group execution
+    /// (one real thread per group member). Set by
+    /// <see cref="CPUMethodEmitter"/>. In cooperative mode, warp
+    /// primitives route through the per-group <c>_ctx</c> context's
+    /// barrier-backed helpers instead of the SIMD-lane intrinsics.
+    /// </summary>
+    public bool Cooperative { get; set; }
+
+    /// <summary>
     /// Returns the broadcast temp name for the given value, applying
     /// overrides if available. Keying by the IR value's ID (not the
     /// result's pool slot name) ensures each call site gets a unique
@@ -75,15 +93,9 @@ sealed class CPUExpressionEmitter(
     /// Returns the C# type name for an IR type, handling both primitives
     /// and structs. Used for generic type parameters in PointerLoad/Store.
     /// </summary>
-    private string GetTypeNameForCodegen(TypeValue type)
-    {
-        if (type is PrimitiveType pt)
-            return ((CPULanguageConfiguration)context.LanguageConfig)
-                .GetPrimitiveTypeName(pt.BasicValueType);
-        if (type is StructureType st)
-            return $"struct_{st.Id}";
-        return "int";
-    }
+    private string GetTypeNameForCodegen(TypeValue type) =>
+        VectorizationAnalysis.GetScalarTypeName(
+            type, (CPULanguageConfiguration)context.LanguageConfig);
 
     /// <summary>
     /// Emits a load operation. When the source is a LoadElementAddress on a
@@ -99,7 +111,44 @@ sealed class CPUExpressionEmitter(
             var view = ResolveOperand(lea.Source);
             var index = ResolveOperand(lea.Offset);
 
-            if (analysis.IsScalar(lea.Offset))
+            if (!analysis.IsScalar(lea.Source)
+                && !analysis.IsScalar(lea.Offset)
+                && lea.Source.Type is ViewType
+                && context.NeedsVariable(lea.Source))
+            {
+                // The view itself is vectorized — each lane loads one
+                // element from its own view.
+                var idxExpr = analysis.IsScalar(lea.Offset)
+                    ? index : $"{index}[_si]";
+                context.WriteLine(
+                    "for (int _si = 0; _si < SIMDWidth; _si++)");
+                context.OpenScope();
+                context.WriteLine(
+                    $"{result}[_si] = {ActiveMaskName}[_si] " +
+                    $"? {view}[_si][{idxExpr}] : default;");
+                context.CloseScope();
+            }
+            else if (!analysis.IsScalar(lea.Source)
+                && !analysis.IsScalar(lea.Offset))
+            {
+                // Vectorized base without view-vector storage: per-lane
+                // dereference. Per-lane pointers are stored as nint[] and
+                // need an element-type cast before indexing.
+                var idxExpr = analysis.IsScalar(lea.Offset)
+                    ? index : $"{index}[_si]";
+                var laneBase = lea.Source.Type is PointerType lpt
+                    ? $"(({GetTypeNameForCodegen(lpt.ElementType)}*)" +
+                      $"{view}[_si])"
+                    : view;
+                context.WriteLine(
+                    "for (int _si = 0; _si < SIMDWidth; _si++)");
+                context.OpenScope();
+                context.WriteLine(
+                    $"{result}[_si] = {ActiveMaskName}[_si] " +
+                    $"? {laneBase}[{idxExpr}] : default;");
+                context.CloseScope();
+            }
+            else if (analysis.IsScalar(lea.Offset))
             {
                 // Use 'var' only for inline declarations; pre-declared
                 // variables (e.g., pool redirects) must not re-declare.
@@ -173,7 +222,25 @@ sealed class CPUExpressionEmitter(
             var view = ResolveOperand(lea.Source);
             var index = ResolveOperand(lea.Offset);
 
-            if (analysis.IsScalar(lea.Offset))
+            if (!analysis.IsScalar(lea.Source)
+                && lea.Source.Type is ViewType
+                && context.NeedsVariable(lea.Source))
+            {
+                // The view itself is vectorized — each lane stores one
+                // element into its own view.
+                var idxExpr = analysis.IsScalar(lea.Offset)
+                    ? index : $"{index}[_si]";
+                var valExpr = analysis.IsScalar(store.Value)
+                    ? value : $"{value}[_si]";
+                context.WriteLine(
+                    "for (int _si = 0; _si < SIMDWidth; _si++)");
+                context.OpenScope();
+                context.WriteLine(
+                    $"if ({ActiveMaskName}[_si]) " +
+                    $"{view}[_si][{idxExpr}] = {valExpr};");
+                context.CloseScope();
+            }
+            else if (analysis.IsScalar(lea.Offset))
             {
                 // For scalar index into a view, extract lane 0 if value is vectorized
                 if (!analysis.IsScalar(store.Value))
@@ -283,7 +350,9 @@ sealed class CPUExpressionEmitter(
             };
             if (op is not null)
             {
-                context.WriteLine($"var {result} = {left} {op} {right};");
+                context.WriteLine(context.NeedsVariable(binary)
+                    ? $"{result} = {left} {op} {right};"
+                    : $"var {result} = {left} {op} {right};");
                 return;
             }
 
@@ -292,12 +361,16 @@ sealed class CPUExpressionEmitter(
             {
                 BinaryArithmeticKind.Max => "System.Math.Max",
                 BinaryArithmeticKind.Min => "System.Math.Min",
+                BinaryArithmeticKind.Pow when binary.Type is PrimitiveType
+                    { BasicValueType: BasicValueType.Float64 } => "System.Math.Pow",
+                BinaryArithmeticKind.Pow => "System.MathF.Pow",
                 _ => null
             };
             if (scalarMethod is not null)
             {
-                context.WriteLine(
-                    $"var {result} = {scalarMethod}({left}, {right});");
+                context.WriteLine(context.NeedsVariable(binary)
+                    ? $"{result} = {scalarMethod}({left}, {right});"
+                    : $"var {result} = {scalarMethod}({left}, {right});");
                 return;
             }
 
@@ -319,6 +392,7 @@ sealed class CPUExpressionEmitter(
             BinaryArithmeticKind.Shr => "ShiftRight",
             BinaryArithmeticKind.Max => "Max",
             BinaryArithmeticKind.Min => "Min",
+            BinaryArithmeticKind.Pow => "Pow",
             _ => throw new System.NotSupportedException(
                 $"Binary op {binary.Kind} not supported")
         };
@@ -464,12 +538,20 @@ sealed class CPUExpressionEmitter(
                 UnaryArithmeticKind.Log10 => $"Math.Log10({operand})",
                 UnaryArithmeticKind.Floor => $"Math.Floor({operand})",
                 UnaryArithmeticKind.Ceiling => $"Math.Ceiling({operand})",
-                UnaryArithmeticKind.Rcp => $"(1.0 / {operand})",
+                UnaryArithmeticKind.Rcp =>
+                    unary.Type is PrimitiveType ptRcp
+                        && ptRcp.BasicValueType == BasicValueType.Float64
+                        ? $"(1.0 / {operand})"
+                        : $"(1.0f / {operand})",
                 _ => null
             };
             if (expr != null)
             {
-                context.WriteLine($"var {result} = {expr};");
+                // Pre-declared scalars (used across regions) need an
+                // assignment, not a re-declaration.
+                context.WriteLine(context.NeedsVariable(unary)
+                    ? $"{result} = {expr};"
+                    : $"var {result} = {expr};");
                 return;
             }
             // Unknown kind — fall through to shared emitter via return false
@@ -479,6 +561,30 @@ sealed class CPUExpressionEmitter(
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var elemType = (unary.Type is PrimitiveType pt)
             ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
+
+        // Reciprocal has no CPUMathIntrinsics helper — emit 1.0/x via
+        // a broadcasted numerator and vectorized divide. Float division
+        // can't throw, so masked-out lanes need no divisor guard.
+        if (unary.Kind == UnaryArithmeticKind.Rcp)
+        {
+            var bcast = GetBroadcastName(unary);
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
+                $"{bcast}, ({elemType})1);");
+            context.WriteLine(
+                $"CPUMathIntrinsics.Divide<{elemType}>(" +
+                    $"{result}, {bcast}, {operand});");
+            return;
+        }
+
+        // Bitwise NOT on bool operands has no IBitwiseOperators<bool>
+        // implementation — lower it to a mask negation instead.
+        if (unary.Kind == UnaryArithmeticKind.Not && elemType == "bool")
+        {
+            context.WriteLine(
+                $"CPUVectorIntrinsics.NotMask({result}, {operand});");
+            return;
+        }
 
         string? method = unary.Kind switch
         {
@@ -549,7 +655,9 @@ sealed class CPUExpressionEmitter(
                 _ => throw new System.NotSupportedException(
                     $"Compare {compare.Kind} not supported")
             };
-            context.WriteLine($"var {result} = {left} {op} {right};");
+            context.WriteLine(context.NeedsVariable(compare)
+                ? $"{result} = {left} {op} {right};"
+                : $"var {result} = {left} {op} {right};");
             return;
         }
 
@@ -721,7 +829,9 @@ sealed class CPUExpressionEmitter(
         // loop without `var`.
         if (analysis.IsScalar(cast))
         {
-            context.WriteLine($"var {result} = {scalarHelper}({operand});");
+            context.WriteLine(context.NeedsVariable(cast)
+                ? $"{result} = {scalarHelper}({operand});"
+                : $"var {result} = {scalarHelper}({operand});");
             return;
         }
 
@@ -762,7 +872,9 @@ sealed class CPUExpressionEmitter(
         // loop without `var`.
         if (analysis.IsScalar(cast))
         {
-            context.WriteLine($"var {result} = {scalarHelper}({operand});");
+            context.WriteLine(context.NeedsVariable(cast)
+                ? $"{result} = {scalarHelper}({operand});"
+                : $"var {result} = {scalarHelper}({operand});");
             return;
         }
 
@@ -800,23 +912,44 @@ sealed class CPUExpressionEmitter(
                 // The IR source is signed but the C# type is unsigned
                 // (e.g., Int8→sbyte but the var is byte). Cast through
                 // the signed type to get proper sign extension.
-                context.WriteLine(
-                    $"var {result} = ({targetType})({signedSourceType})" +
-                    $"{operand};");
+                context.WriteLine(context.NeedsVariable(convert)
+                    ? $"{result} = ({targetType})({signedSourceType}){operand};"
+                    : $"var {result} = ({targetType})({signedSourceType})" +
+                      $"{operand};");
             }
             else
             {
-                context.WriteLine(
-                    $"var {result} = ({targetType}){operand};");
+                context.WriteLine(context.NeedsVariable(convert)
+                    ? $"{result} = ({targetType}){operand};"
+                    : $"var {result} = ({targetType}){operand};");
             }
         }
         else
         {
-            var sourceType = config.GetPrimitiveTypeName(
+            // The IR tracks signedness via convert flags, but per-lane
+            // storage is keyed by the (signed) basic value type — bridge
+            // the gap with a reinterpret cast of the span when the
+            // semantic and storage element types differ.
+            var sourceType = config.GetPrimitiveTypeName(convert.SourceType);
+            var sourceStorageType = config.GetPrimitiveTypeName(
                 ((PrimitiveType)convert.Value.Type).BasicValueType);
+            var resultStorageType = config.GetPrimitiveTypeName(
+                ((PrimitiveType)convert.Type).BasicValueType);
+
+            var srcExpr = sourceType == sourceStorageType
+                ? operand
+                : $"System.Runtime.InteropServices.MemoryMarshal" +
+                  $".Cast<{sourceStorageType}, {sourceType}>" +
+                  $"((Span<{sourceStorageType}>){operand})";
+            var dstExpr = targetType == resultStorageType
+                ? result
+                : $"System.Runtime.InteropServices.MemoryMarshal" +
+                  $".Cast<{resultStorageType}, {targetType}>" +
+                  $"((Span<{resultStorageType}>){result})";
+
             context.WriteLine(
                 $"CPUMathIntrinsics.Convert<{sourceType}, {targetType}>(" +
-                $"{result}, {operand});");
+                $"{dstExpr}, {srcExpr});");
         }
     }
 
@@ -832,29 +965,46 @@ sealed class CPUExpressionEmitter(
         var falseVal = ResolveOperand(predicate.FalseValue);
         var result = context.GetValueName(predicate);
 
-        if (analysis.IsScalar(predicate.Condition))
-        {
-            // Scalar condition — plain ternary
-            context.WriteLine(
-                $"var {result} = {condition} ? {trueVal} : {falseVal};");
-            return;
-        }
-
-        // Vectorized condition — use Select with explicit type arg
-        var config = (CPULanguageConfiguration)context.LanguageConfig;
-        var elemType = predicate.Type is PrimitiveType pt
-            ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
-
         // Use the value's unique ID for temporary variable names to avoid
         // collisions when multiple Predicate values reuse the same pool slot.
         var uid = predicate.Id;
+
+        if (analysis.IsScalar(predicate))
+        {
+            // Fully scalar predicate — plain ternary. Only declare when
+            // the value has no pre-allocated variable.
+            context.WriteLine(context.NeedsVariable(predicate)
+                ? $"{result} = {condition} ? {trueVal} : {falseVal};"
+                : $"var {result} = {condition} ? {trueVal} : {falseVal};");
+            return;
+        }
+
+        // Vectorized predicate — use Select with explicit type arg
+        var config = (CPULanguageConfiguration)context.LanguageConfig;
+        var elemType =
+            VectorizationAnalysis.GetVectorElemTypeName(
+                predicate.Type, config);
+
+        // A scalar condition needs broadcasting into a mask for Select.
+        if (analysis.IsScalar(predicate.Condition))
+        {
+            var condBcast = $"_selcond_{uid}";
+            if (_declaredSelectTemps.Add(condBcast))
+                context.WriteLine(
+                    $"var {condBcast} = new bool[SIMDWidth];");
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<bool>(" +
+                $"{condBcast}, {condition});");
+            condition = condBcast;
+        }
 
         // Ensure true/false values are vectorized (broadcast if scalar)
         if (analysis.IsScalar(predicate.TrueValue))
         {
             var bcast = $"_sel_{uid}_t";
-            context.WriteLine(
-                $"var {bcast} = new {elemType}[SIMDWidth];");
+            if (_declaredSelectTemps.Add(bcast))
+                context.WriteLine(
+                    $"var {bcast} = new {elemType}[SIMDWidth];");
             context.WriteLine(
                 $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
                 $"{bcast}, {trueVal});");
@@ -863,8 +1013,9 @@ sealed class CPUExpressionEmitter(
         if (analysis.IsScalar(predicate.FalseValue))
         {
             var bcast = $"_sel_{uid}_f";
-            context.WriteLine(
-                $"var {bcast} = new {elemType}[SIMDWidth];");
+            if (_declaredSelectTemps.Add(bcast))
+                context.WriteLine(
+                    $"var {bcast} = new {elemType}[SIMDWidth];");
             context.WriteLine(
                 $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
                 $"{bcast}, {falseVal});");
@@ -925,6 +1076,45 @@ sealed class CPUExpressionEmitter(
                 "Custom warp reduce operations must be lowered before codegen");
         var type = reduce.BasicValueType.GetArithmeticBasicValueType(false);
 
+        if (Cooperative)
+        {
+            // Real per-thread execution: reduce through the group
+            // context's barrier-backed warp helpers. Only lane 0 of the
+            // SIMD emulation is real — scalar operands pass through,
+            // vectorized ones take their first lane.
+            var coopArg = analysis.IsScalar(reduce.Variable)
+                ? variable
+                : $"{variable}[0]";
+            var coopMethod = op switch
+            {
+                BinaryArithmeticKind.Add => "WarpReduceAdd",
+                BinaryArithmeticKind.Mul => "WarpReduceMul",
+                BinaryArithmeticKind.Min => "WarpReduceMin",
+                BinaryArithmeticKind.Max => "WarpReduceMax",
+                BinaryArithmeticKind.And => "WarpReduceAnd",
+                BinaryArithmeticKind.Or => "WarpReduceOr",
+                BinaryArithmeticKind.Xor => "WarpReduceXor",
+                _ => throw new System.NotSupportedException(
+                    $"Warp reduce op {op} not supported cooperatively")
+            };
+            var coopConfig =
+                (CPULanguageConfiguration)context.LanguageConfig;
+            var coopElem = coopConfig.GetPrimitiveTypeName(
+                ((PrimitiveType)reduce.Type).BasicValueType);
+            if (analysis.IsScalar(reduce))
+            {
+                context.WriteLine(
+                    $"{result} = _ctx.{coopMethod}({coopArg}, _tid);");
+            }
+            else
+            {
+                context.WriteLine(
+                    $"CPUVectorIntrinsics.Broadcast<{coopElem}>" +
+                    $"({result}, _ctx.{coopMethod}({coopArg}, _tid));");
+            }
+            return;
+        }
+
         if (analysis.IsScalar(reduce.Variable))
         {
             var config = (CPULanguageConfiguration)context.LanguageConfig;
@@ -955,6 +1145,55 @@ sealed class CPUExpressionEmitter(
             ?? throw new System.NotSupportedException(
                 "Custom warp scan operations must be lowered before codegen");
         var type = scan.BasicValueType.GetArithmeticBasicValueType(false);
+
+        if (Cooperative)
+        {
+            var coopArg = analysis.IsScalar(scan.Variable)
+                ? variable
+                : $"{variable}[0]";
+            var coopConfig =
+                (CPULanguageConfiguration)context.LanguageConfig;
+            var coopElem = coopConfig.GetPrimitiveTypeName(
+                ((PrimitiveType)scan.Type).BasicValueType);
+            var (coopOp, coopIdentity) = op switch
+            {
+                BinaryArithmeticKind.Add =>
+                    ("static (a, b) => a + b", "default"),
+                BinaryArithmeticKind.Mul =>
+                    ("static (a, b) => a * b", $"({coopElem})1"),
+                BinaryArithmeticKind.Min =>
+                    ($"static (a, b) => {coopElem}.Min(a, b)",
+                        $"{coopElem}.MaxValue"),
+                BinaryArithmeticKind.Max =>
+                    ($"static (a, b) => {coopElem}.Max(a, b)",
+                        $"{coopElem}.MinValue"),
+                BinaryArithmeticKind.And =>
+                    ("static (a, b) => a & b", $"~({coopElem})0"),
+                BinaryArithmeticKind.Or =>
+                    ("static (a, b) => a | b", "default"),
+                BinaryArithmeticKind.Xor =>
+                    ("static (a, b) => a ^ b", "default"),
+                _ => throw new System.NotSupportedException(
+                    $"Warp scan op {op} not supported cooperatively")
+            };
+            var inclusive = scan.Kind == WarpScanKind.Inclusive
+                ? "true"
+                : "false";
+            var coopCall =
+                $"_ctx.WarpScan<{coopElem}>({coopArg}, _tid, " +
+                $"{coopOp}, {coopIdentity}, {inclusive})";
+            if (analysis.IsScalar(scan))
+            {
+                context.WriteLine($"{result} = {coopCall};");
+            }
+            else
+            {
+                context.WriteLine(
+                    $"CPUVectorIntrinsics.Broadcast<{coopElem}>" +
+                    $"({result}, {coopCall});");
+            }
+            return;
+        }
 
         if (analysis.IsScalar(scan.Variable))
         {
@@ -990,6 +1229,44 @@ sealed class CPUExpressionEmitter(
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var elemType = config.GetPrimitiveTypeName(
             ((PrimitiveType)shuffle.Type).BasicValueType);
+
+        if (Cooperative)
+        {
+            // Barrier-backed warp exchange: write this thread's value,
+            // sync the warp, read the origin lane's slot. Up/Down/Xor
+            // kinds derive the origin lane from this thread's lane.
+            var coopArg = analysis.IsScalar(shuffle.Variable)
+                ? variable
+                : $"{variable}[0]";
+            var laneExpr = "_tid - _tid / _ctx.WarpSize * _ctx.WarpSize";
+            var coopGenericOrigin = analysis.IsScalar(shuffle.Origin)
+                ? origin
+                : $"{origin}[0]";
+            var coopOrigin = shuffle.Kind switch
+            {
+                ShuffleKind.Generic => coopGenericOrigin,
+                ShuffleKind.Up => $"{laneExpr} - ({origin})",
+                ShuffleKind.Down => $"{laneExpr} + ({origin})",
+                ShuffleKind.Xor => $"{laneExpr} ^ ({origin})",
+                _ => throw new System.NotSupportedException(
+                    $"Shuffle kind {shuffle.Kind} not supported " +
+                    "cooperatively")
+            };
+            var coopCall =
+                $"_ctx.WarpShuffle<{elemType}>({coopArg}, " +
+                $"{coopOrigin}, _tid)";
+            if (analysis.IsScalar(shuffle))
+            {
+                context.WriteLine($"{result} = {coopCall};");
+            }
+            else
+            {
+                context.WriteLine(
+                    $"CPUVectorIntrinsics.Broadcast<{elemType}>" +
+                    $"({result}, {coopCall});");
+            }
+            return;
+        }
 
         if (analysis.IsScalar(shuffle.Origin))
         {
@@ -1076,5 +1353,59 @@ sealed class CPUExpressionEmitter(
         context.WriteLine(
             $"{result} = CPUAtomicIntrinsics.{operation}(" +
             $"{target}, {value}, {ActiveMaskName});");
+    }
+
+    /// <summary>
+    /// Emits a masked atomic compare-exchange operation (only active lanes
+    /// perform the operation).
+    /// </summary>
+    /// <remarks>
+    /// Both the value and compare operands must be per-lane spans for
+    /// <see cref="CPUAtomicIntrinsics.CompareExchange"/> — scalar operands
+    /// are broadcast into temporaries first, mirroring
+    /// <see cref="EmitAtomic"/>.
+    /// </remarks>
+    public void EmitAtomicCAS(AtomicCAS cas)
+    {
+        var valueType = ((PrimitiveType)cas.Value.Type).BasicValueType;
+        if (valueType is BasicValueType.Int8 or BasicValueType.Int16
+                       or BasicValueType.Float16)
+            throw new System.NotSupportedException(
+                $"Sub-word atomic operations ({valueType}) are not supported " +
+                $"on the CPU backend. Use 32-bit or wider types for atomics.");
+
+        var target = ResolveOperand(cas.Target);
+        var value = ResolveOperand(cas.Value);
+        var compare = ResolveOperand(cas.Compare);
+        var result = context.GetValueName(cas);
+
+        var config = (CPULanguageConfiguration)context.LanguageConfig;
+        var elemType = config.GetPrimitiveTypeName(valueType);
+
+        if (analysis.IsScalar(cas.Value))
+        {
+            var bcast = $"_atomic_val_{cas.Id}";
+            context.WriteLine(
+                $"var {bcast} = new {elemType}[SIMDWidth];");
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
+                $"{bcast}, {value});");
+            value = bcast;
+        }
+
+        if (analysis.IsScalar(cas.Compare))
+        {
+            var bcast = $"_atomic_cmp_{cas.Id}";
+            context.WriteLine(
+                $"var {bcast} = new {elemType}[SIMDWidth];");
+            context.WriteLine(
+                $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
+                $"{bcast}, {compare});");
+            compare = bcast;
+        }
+
+        context.WriteLine(
+            $"{result} = CPUAtomicIntrinsics.CompareExchange(" +
+            $"{target}, {value}, {compare}, {ActiveMaskName});");
     }
 }

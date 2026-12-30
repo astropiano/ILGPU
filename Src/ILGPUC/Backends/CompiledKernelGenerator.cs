@@ -195,12 +195,29 @@ sealed class CompiledKernelGenerator : DisposeBase
             $"new Guid(\"{_kernelGuid}\");");
         WriteLine();
 
-        // 2b. Runtime kernel cache — set once during accelerator init,
-        // accessed at zero cost per launch
-        WriteLine("private static Kernel? _runtimeKernel;");
+        // 2b. Runtime kernel cache — per accelerator. A kernel loaded on
+        // one accelerator owns backend state (pipeline, module) that must
+        // never be launched through another accelerator's stream.
+        WriteLine("private static readonly " +
+            "ConditionalWeakTable<Accelerator, Kernel> _runtimeKernels = " +
+            "new();");
+        WriteLine("private static CompiledKernel? _compiledKernel;");
         WriteLine(
             "protected override void OnKernelLoaded(Kernel kernel) " +
-            "=> _runtimeKernel = kernel;");
+            "{ _compiledKernel ??= this; " +
+            "_runtimeKernels.AddOrUpdate(kernel.Accelerator!, kernel); }");
+        WriteLine(
+            "private static Kernel GetRuntimeKernel(Accelerator " +
+            "accelerator)");
+        WriteLine("{");
+        WriteLine(
+            "    var kernel = _runtimeKernels.GetValue(accelerator, " +
+            "static acc => acc.LoadCompiledKernel(_compiledKernel!));");
+        WriteLine(
+            "    if (kernel.IsDisposed) throw new ObjectDisposedException(" +
+            "nameof(Kernel), \"Kernel was disposed with its accelerator.\");");
+        WriteLine("    return kernel;");
+        WriteLine("}");
         WriteLine();
 
         // 3. Emit fallback warning if binary was requested but not available
@@ -627,6 +644,18 @@ sealed class CompiledKernelGenerator : DisposeBase
     /// <summary>
     /// Emits the flat KernelArgs struct used by FlatStructLauncherEmitter backends.
     /// </summary>
+    /// <summary>
+    /// Whether the entry point carries a trailing <c>param_extent</c>
+    /// argument marshaling <c>userExtent</c>: scalar-1D index kernels on
+    /// backends whose launch grids overshoot to whole blocks guard threads
+    /// past the user extent (see
+    /// <see cref="LanguageConfiguration.RequiresBoundsCheckParameter"/>).
+    /// </summary>
+    private bool NeedsExtentParameter =>
+        _launcherEmitter.RequiresBoundsCheckParameter
+        && _indexDimOverride != 0
+        && _module.EntryPoint?.Parameters[0].Type is PrimitiveType;
+
     private void EmitKernelArgsStruct(List<ParameterInfo> parameters)
     {
         WriteLine("[StructLayout(LayoutKind.Sequential)]");
@@ -637,6 +666,9 @@ sealed class CompiledKernelGenerator : DisposeBase
         {
             WriteLine($"public {param.MarshaledTypeName} {param.Name};");
         }
+
+        if (NeedsExtentParameter)
+            WriteLine("public long param_extent;");
 
         CloseScope();
         WriteLine();
@@ -718,6 +750,7 @@ sealed class CompiledKernelGenerator : DisposeBase
         // before calling KernelEntryPoint. The backend surfaces the
         // post-backend-transform struct name via EntryPointIndexTypeName.
         ctx.KernelIndexTypeName = _compiled.EntryPointIndexTypeName;
+        ctx.CooperativeLaunch = _compiled.CooperativeLaunch;
 
         _launcherEmitter.EmitLaunchBody(ctx, parameters);
 
@@ -816,6 +849,9 @@ sealed class CompiledKernelGenerator : DisposeBase
                     break;
             }
         }
+
+        if (NeedsExtentParameter)
+            WriteLine("args.param_extent = userExtent;");
 
         WriteLine();
     }
@@ -926,6 +962,7 @@ sealed class CompiledKernelGenerator : DisposeBase
             SimdWidth = _simdWidth,
             BufferPool = _compiled.BufferPool,
             ActiveEmbedMode = _effectiveEmbedMode,
+            HasExtentParameter = NeedsExtentParameter,
         };
 
     #endregion

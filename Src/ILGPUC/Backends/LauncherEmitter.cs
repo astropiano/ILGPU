@@ -211,6 +211,22 @@ sealed class LauncherEmissionContext
     /// <c>KernelIndex</c> struct before calling KernelEntryPoint.
     /// </summary>
     public string? KernelIndexTypeName { get; set; }
+
+    /// <summary>
+    /// Whether the kernel requires cooperative group execution — one real
+    /// thread per group member, a per-group context carrying shared memory
+    /// and real barriers. Only meaningful together with
+    /// <see cref="KernelIndexTypeName"/> on the CPU backend.
+    /// </summary>
+    public bool CooperativeLaunch { get; set; }
+
+    /// <summary>
+    /// Set by <c>CompiledKernelGenerator</c> when the entry point carries a
+    /// trailing <c>param_extent</c> argument (scalar-1D index kernels on
+    /// backends with <see cref="LauncherEmitter.RequiresBoundsCheckParameter"/>).
+    /// The launcher marshals <c>userExtent</c> into the trailing slot.
+    /// </summary>
+    public bool HasExtentParameter { get; set; }
 }
 
 /// <summary>
@@ -227,6 +243,14 @@ abstract class LauncherEmitter
     /// Whether this backend requires a flat KernelArgs struct for dispatch.
     /// </summary>
     public abstract bool NeedsKernelArgsStruct { get; }
+
+    /// <summary>
+    /// Whether scalar-1D kernels get a trailing <c>param_extent</c> argument
+    /// marshaling <c>userExtent</c> (mirrors
+    /// <see cref="LanguageConfiguration.RequiresBoundsCheckParameter"/> on the
+    /// code-generation side).
+    /// </summary>
+    public virtual bool RequiresBoundsCheckParameter => false;
 
     /// <summary>
     /// Emits the platform-specific launch body inside the Launch method.

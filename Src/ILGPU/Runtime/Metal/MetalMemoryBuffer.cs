@@ -11,6 +11,7 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace ILGPU.Runtime.Metal;
 
@@ -24,6 +25,47 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
     /// Returns the native MTLBuffer handle.
     /// </summary>
     internal IntPtr MetalBuffer { get; private set; }
+
+    /// <summary>
+    /// A process-lifetime Objective-C global block that frees its pointer
+    /// argument via <see cref="NativeMemory.AlignedFree"/> — installed as the
+    /// MTLBuffer deallocator for buffers that own wrapped memory. Metal
+    /// invokes it when the buffer's last reference (including in-flight GPU
+    /// work) is released.
+    /// </summary>
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void BlockInvokeDelegate(
+        IntPtr block, IntPtr pointer, nuint length);
+
+    private static readonly BlockInvokeDelegate AlignedFreeInvoke =
+        static (block, pointer, length) =>
+        {
+            unsafe { NativeMemory.AlignedFree(pointer.ToPointer()); }
+        };
+
+    private static readonly IntPtr AlignedFreeBlock = CreateAlignedFreeBlock();
+
+    /// <summary>
+    /// Builds a global-scope ObjC block (no captures, no copy/dispose
+    /// helpers) wrapping <see cref="NativeMemory.AlignedFree"/>.
+    /// </summary>
+    private static unsafe IntPtr CreateAlignedFreeBlock()
+    {
+        var libSystem = NativeLibrary.Load("/usr/lib/libSystem.B.dylib");
+        var blockClass = NativeLibrary.GetExport(
+            libSystem, "_NSConcreteGlobalBlock");
+
+        // Block layout: isa, flags|reserved, invoke, descriptor*
+        var block = (void**)NativeMemory.AllocZeroed(4 * (nuint)sizeof(void*));
+        var descriptor = (ulong*)NativeMemory.AllocZeroed(2 * sizeof(ulong));
+        descriptor[1] = 4UL * (ulong)sizeof(void*); // block struct size
+
+        block[0] = (void*)blockClass;
+        // flags = 0 / reserved = 0 in block[1]
+        block[2] = (void*)Marshal.GetFunctionPointerForDelegate(AlignedFreeInvoke);
+        block[3] = descriptor;
+        return (IntPtr)block;
+    }
 
     /// <summary>
     /// Creates a new Metal memory buffer.
@@ -58,6 +100,83 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
             // For shared storage mode, contents returns a CPU-accessible pointer
             // that is also accessible by the GPU (unified memory).
             NativePtr = MetalAPI.GetBufferContents(MetalBuffer);
+        }
+
+        if (accelerator.DefaultStream is MetalStream ms)
+        {
+            _createStream = ms;
+            _createStreamSeq = ms.CommitSequence;
+        }
+    }
+
+    /// <summary>
+    /// The stream this buffer was allocated on and that stream's
+    /// <see cref="MetalStream.CommitSequence"/> at the time. While the
+    /// sequence is unchanged, no committed command buffer can reference this
+    /// buffer — CPU copies then need no conservative stream drain.
+    /// </summary>
+    private MetalStream? _createStream;
+    private long _createStreamSeq = -1;
+
+    private void SyncIfPotentiallyInUse(AcceleratorStream stream)
+    {
+        if (stream is not MetalStream ms
+            || !ReferenceEquals(ms, _createStream)
+            || ms.CommitSequence != _createStreamSeq)
+        {
+            stream.Synchronize();
+        }
+    }
+
+    /// <summary>
+    /// Creates a Metal buffer that wraps existing page-aligned CPU memory via
+    /// <c>newBufferWithBytesNoCopy:</c> — the data never crosses a copy. The
+    /// backing pages are shared between CPU and GPU on unified-memory
+    /// systems, so large uploads avoid the per-page fault cost of freshly
+    /// allocated MTLBuffer storage.
+    /// </summary>
+    /// <param name="accelerator">The parent Metal accelerator.</param>
+    /// <param name="length">Number of elements.</param>
+    /// <param name="elementSize">Size of each element in bytes.</param>
+    /// <param name="memory">Page-aligned pointer to the backing memory.</param>
+    /// <param name="takeOwnership">
+    /// When true, the buffer frees <paramref name="memory"/> via
+    /// <see cref="NativeMemory.AlignedFree"/> on disposal.
+    /// </param>
+    internal unsafe MetalMemoryBuffer(
+        MetalAccelerator accelerator,
+        long length,
+        int elementSize,
+        void* memory,
+        bool takeOwnership)
+        : base(accelerator, length, elementSize)
+    {
+        if (LengthInBytes == 0)
+        {
+            MetalBuffer = IntPtr.Zero;
+            NativePtr = IntPtr.Zero;
+            return;
+        }
+
+        MetalBuffer = MetalAPI.NewBufferNoCopy(
+            accelerator.DeviceHandle,
+            memory,
+            (ulong)LengthInBytes,
+            MetalResourceOptions.StorageModeShared,
+            takeOwnership ? AlignedFreeBlock : IntPtr.Zero);
+
+        MetalException.ThrowIfNull(
+            MetalBuffer,
+            IntPtr.Zero,
+            MetalError.BufferAllocationFailed,
+            $"Failed to wrap {LengthInBytes} bytes as a Metal buffer");
+
+        NativePtr = MetalAPI.GetBufferContents(MetalBuffer);
+
+        if (accelerator.DefaultStream is MetalStream ms)
+        {
+            _createStream = ms;
+            _createStreamSeq = ms.CommitSequence;
         }
     }
 
@@ -94,8 +213,8 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
         if (targetView.Length == 0)
             return;
 
-        // Synchronize to ensure no in-flight GPU work on this buffer.
-        stream.Synchronize();
+        // Synchronize only if submitted work could reference this buffer.
+        SyncIfPotentiallyInUse(stream);
 
         var ptr = targetView.LoadEffectiveAddressAsPtr();
         Unsafe.InitBlock(
@@ -113,8 +232,8 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
         if (sourceView.Length == 0)
             return;
 
-        // Synchronize to ensure GPU is done with the source buffer.
-        stream.Synchronize();
+        // Synchronize only if submitted work could reference this buffer.
+        SyncIfPotentiallyInUse(stream);
 
         var src = sourceView.LoadEffectiveAddressAsPtr();
         var dst = targetView.LoadEffectiveAddressAsPtr();
@@ -133,8 +252,8 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
         if (sourceView.Length == 0)
             return;
 
-        // Synchronize to ensure GPU is done with the target buffer.
-        stream.Synchronize();
+        // Synchronize only if submitted work could reference this buffer.
+        SyncIfPotentiallyInUse(stream);
 
         var src = sourceView.LoadEffectiveAddressAsPtr();
         var dst = targetView.LoadEffectiveAddressAsPtr();
@@ -149,6 +268,9 @@ public sealed class MetalMemoryBuffer : MemoryBuffer
     {
         if (MetalBuffer != IntPtr.Zero)
         {
+            // Owned wrapped memory is released through the MTLBuffer's
+            // deallocator block, which Metal invokes once no GPU work can
+            // still read the pages — no CPU-side sync is needed here.
             MetalAPI.Release(MetalBuffer);
             MetalBuffer = IntPtr.Zero;
             NativePtr = IntPtr.Zero;

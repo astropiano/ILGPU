@@ -84,4 +84,26 @@ public abstract class BasicLoopExecutionTests : ExecutionTestBase
             ["Kernels.LoopWithContinueKernel"],
             ["25", "25", "25", "25"]);
     }
+
+    [SkippableFact]
+    public async Task LoopInvariantCarry_ProducesCorrectOutput()
+    {
+        // row*inner stays live across a multi-block loop body; its pool
+        // slot must not be reused by the per-iteration k*columns term.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/BasicLoop/LoopInvariantCarry.cs",
+            ["Kernels.LoopInvariantCarryKernel"],
+            ["11", "14", "17", "20", "23", "30", "37", "44"]);
+    }
+
+    [SkippableFact]
+    public async Task SequentialLoopsCarry_ProducesCorrectOutput()
+    {
+        // A value produced between loops stays live across a third loop
+        // before its final use.
+        await VerifyProgramOutputWithToleranceAsync(
+            "TestPrograms/BasicLoop/SequentialLoopsCarry.cs",
+            ["Kernels.SequentialLoopsCarryKernel"],
+            ["7.4583397", "6.4583397"]);
+    }
 }

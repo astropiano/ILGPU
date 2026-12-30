@@ -29,6 +29,15 @@ namespace ILGPUC.Backends.CPU;
 /// <param name="vectorWidth">The current vector width.</param>
 sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
 {
+    /// <summary>
+    /// Whether the current entry point is emitted for cooperative group
+    /// execution (one real thread per group member). Set by
+    /// <see cref="CPUMethodEmitter"/> per method. In cooperative mode,
+    /// barriers map to a real <c>System.Threading.Barrier</c> on the
+    /// per-group <c>_ctx</c> context instead of a no-op.
+    /// </summary>
+    public bool Cooperative { get; set; }
+
     #region Mathematical Operations
 
     /// <summary>
@@ -228,28 +237,40 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
 
     #region Bit-Reinterpret Casts
 
-    // The CPU backend handles FloatAsIntCast / IntAsFloatCast via
-    // CPUExpressionEmitter.EmitFloatAsIntCast / EmitIntAsFloatCast and never
-    // routes through the shared ExpressionEmitter dispatch, so these are
-    // unreachable. Kept abstract-conforming with a clear failure mode.
+    // CPUExpressionEmitter.EmitFloatAsIntCast / EmitIntAsFloatCast handle
+    // these as statements for materialized values, but single-use scalar
+    // casts are inlined by consumers through the shared ExpressionEmitter
+    // dispatch — this path provides the scalar inline form.
 
     /// <inheritdoc/>
     public override string EmitFloatAsInt(
         string arg,
         BasicValueType sourceType,
         BasicValueType targetType) =>
-        throw new NotSupportedException(
-            "CPU backend uses CPUExpressionEmitter.EmitFloatAsIntCast directly; " +
-            "this path should not be reached.");
+        sourceType switch
+        {
+            BasicValueType.Float16 =>
+                $"BitConverter.HalfToInt16Bits((Half)({arg}))",
+            BasicValueType.Float32 => $"BitConverter.SingleToInt32Bits({arg})",
+            BasicValueType.Float64 => $"BitConverter.DoubleToInt64Bits({arg})",
+            _ => throw new NotSupportedException(
+                $"FloatAsIntCast from {sourceType} not supported on CPU"),
+        };
 
     /// <inheritdoc/>
     public override string EmitIntAsFloat(
         string arg,
         BasicValueType sourceType,
         BasicValueType targetType) =>
-        throw new NotSupportedException(
-            "CPU backend uses CPUExpressionEmitter.EmitIntAsFloatCast directly; " +
-            "this path should not be reached.");
+        targetType switch
+        {
+            BasicValueType.Float16 =>
+                $"(Half)BitConverter.Int16BitsToHalf((short)({arg}))",
+            BasicValueType.Float32 => $"BitConverter.Int32BitsToSingle({arg})",
+            BasicValueType.Float64 => $"BitConverter.Int64BitsToDouble({arg})",
+            _ => throw new NotSupportedException(
+                $"IntAsFloatCast to {targetType} not supported on CPU"),
+        };
 
     #endregion
 
@@ -258,10 +279,13 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
     /// <inheritdoc/>
     /// <remarks>
     /// Barriers are no-ops in single-threaded vectorized execution.
-    /// All lanes execute in lockstep.
+    /// All lanes execute in lockstep. Cooperative entry points wait on
+    /// the group's real barrier instead.
     /// </remarks>
     public override string EmitBarrier() =>
-        "/* barrier - vectorized execution, no synchronization needed */";
+        Cooperative
+            ? "_ctx.Barrier.SignalAndWait()"
+            : "/* barrier - vectorized execution, no synchronization needed */";
 
     /// <inheritdoc/>
     public override string EmitMemoryFence() =>
@@ -304,6 +328,25 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
         BroadcastKind kind,
         ArithmeticBasicValueType type)
     {
+        var elemType = GetPrimitiveTypeName(type);
+
+        // Cooperative entry points exchange values through the group
+        // context's barrier-backed helpers.
+        if (Cooperative)
+        {
+            return kind switch
+            {
+                BroadcastKind.WarpLevel =>
+                    $"_ctx.WarpShuffle<{elemType}>({variable}, " +
+                    $"{origin}, _tid)",
+                BroadcastKind.GroupLevel =>
+                    $"_ctx.GroupBroadcast<{elemType}>({variable}, " +
+                    $"{origin}, _tid)",
+                _ => throw new ArgumentException(
+                    $"Unknown broadcast kind: {kind}")
+            };
+        }
+
         var methodName = kind switch
         {
             BroadcastKind.WarpLevel => "Broadcast",
@@ -311,7 +354,6 @@ sealed class CPUIntrinsicEmitter(int? vectorWidth) : IntrinsicEmitter
             _ => throw new ArgumentException($"Unknown broadcast kind: {kind}")
         };
 
-        var elemType = GetPrimitiveTypeName(type);
         return $"CPUVectorIntrinsics.{methodName}<{elemType}>({variable}, {origin})";
     }
 

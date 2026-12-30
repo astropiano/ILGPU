@@ -73,8 +73,10 @@ public sealed class NvccCompiler : CompilerBase
                     outputFlag = "-ptx";
                     break;
                 default:
-                    outputFile = Path.Combine(tempDir, "output.cubin");
-                    outputFlag = "-cubin";
+                    // -fatbin so multiple -gencode entries (SASS + PTX)
+                    // can coexist; cuModuleLoadData accepts it.
+                    outputFile = Path.Combine(tempDir, "output.fatbin");
+                    outputFlag = "-fatbin";
                     break;
             }
 

@@ -20,11 +20,18 @@ namespace ILGPU.Runtime.CPU;
 public sealed class CPUDevice : Device, IDeviceAcceleratorTypeInfo
 {
     /// <summary>
-    /// Default device: array-based vectorization with 8 lanes.
+    /// Default device: array-based vectorization with 8 lanes, matching the
+    /// ILGPUC <c>--simd-width</c> default that baked <c>Warp.Dimension</c>
+    /// into AOT-compiled kernels. Using <c>Vector&lt;int&gt;.Count</c> here
+    /// instead would report 4 on 128-bit-SIMD hosts (e.g. ARM64 NEON), which
+    /// silently desynchronizes host-side launch-extent math
+    /// (<c>accelerator.WarpSize</c>) from the compiled lane width. Compile
+    /// kernels with <c>--simd-width N</c> together with
+    /// <see cref="Emulated(int)"/> to use a different lane width.
     /// Hardware acceleration depends on <see cref="Vector.IsHardwareAccelerated"/>.
     /// </summary>
     public static readonly CPUDevice Default = new(
-        vectorWidth: Vector<int>.Count,
+        vectorWidth: 8,
         isHardwareAccelerated: Vector.IsHardwareAccelerated);
 
     /// <summary>

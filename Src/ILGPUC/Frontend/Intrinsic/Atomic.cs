@@ -53,11 +53,14 @@ partial class Intrinsics
     private static Value? Atomic_CompareExchange(ref InvocationContext context)
     {
         var flags = DetermineAtomicFlags(ref context);
+        var target = context.Pull();  // ref T target
+        var compare = context.Pull(); // T compare (expected)
+        var value = context.Pull();   // T value (desired)
         return context.Builder.CreateAtomicCAS(
             context.Location,
-            context.Pull(),
-            context.Pull(),
-            context.Pull(),
+            target,
+            value,
+            compare,
             flags);
     }
 

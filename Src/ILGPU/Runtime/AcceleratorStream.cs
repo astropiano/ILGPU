@@ -63,8 +63,8 @@ public abstract partial class AcceleratorStream : AcceleratorObject
         OptimalKernelSize = accelerator.OptimalKernelSize;
         NumWarpsPerOptimalGroupSize = XMath.DivRoundUp(
             OptimalKernelSize.GroupSize,
-            accelerator.WarpSize);
-        WarpSize = accelerator.WarpSize;
+            Math.Max(accelerator.WarpSize, 1));
+        WarpSize = Math.Max(accelerator.WarpSize, 1);
         Flags = flags;
     }
 

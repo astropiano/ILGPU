@@ -50,7 +50,13 @@ partial class CodeGenerator
         }
         else
         {
-            var targetFunction = GetMethod(method);
+            // TryGenerateCode may have remapped the target onto a different
+            // method (context.Method) even when it has no intrinsic
+            // generator — e.g., AdvSimd.IsSupported → PlatformSupport.Arm32.
+            // Emitting a call to the original method materializes JIT stub
+            // bodies (self-recursive IsSupported getters) that the inliner
+            // cannot handle.
+            var targetFunction = GetMethod(intrinsicContext.Method);
             result = Builder.CreateCall(
                 Location,
                 targetFunction,

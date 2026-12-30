@@ -11,6 +11,7 @@
 
 using ILGPU.Util;
 using ILGPUC.IR.MethodValues;
+using System.Collections.Generic;
 using ILGPUC.IR.ModuleValues;
 using ILGPUC.IR.ModuleValues.Construction;
 using ILGPUC.IR.PureValues;
@@ -151,8 +152,12 @@ sealed class ModuleTransform : ModuleBuilder, IModuleRewriter, ITransform, IType
     {
         oldValue.Assert(oldValue.Module == OldModule || oldValue.Module == Module);
 
-        // Get the latest replacement value
-        while (newValue is not null && newValue.Generation == Generation)
+        // Get the latest replacement value. Follow the chain regardless of
+        // generation: stopping at old-gen values leaves a stale link that
+        // can point back into oldValue's own chain, producing a mutual
+        // A->B/B->A replacement cycle.
+        var chainSeen = new HashSet<Value>(ReferenceEqualityComparer.Instance);
+        while (newValue is not null && chainSeen.Add(newValue))
         {
             if (!TryGetReplaced(newValue, out var nextValue) || nextValue == newValue)
                 break;
@@ -160,8 +165,13 @@ sealed class ModuleTransform : ModuleBuilder, IModuleRewriter, ITransform, IType
         }
 
         // Ensure all replaced values point to the same replacement.
+        // The visited-set also terminates pre-existing cycles (e.g.
+        // mutual mappings written by ReplaceDirect during inlining):
+        // the revisited entry has already been overwritten with
+        // finalValue, so following it is safe to stop at.
         var finalValue = newValue;
-        for (Value? current = oldValue; current is not null;)
+        var collapseSeen = new HashSet<Value>(ReferenceEqualityComparer.Instance);
+        for (Value? current = oldValue; current is not null && collapseSeen.Add(current);)
         {
             bool wasReplaced = TryGetReplaced(current, out var nextValue);
             if (finalValue is not null && nextValue == finalValue) break;

@@ -328,11 +328,61 @@ sealed partial class ViewCast : BaseAddressSpaceCast
     public TypeValue TargetElementType => Type.ElementType;
 
     /// <inheritdoc cref="PureValue.Rewrite{TRewriter}(in TRewriter)"/>
-    public override Value? Rewrite<TRewriter>(in TRewriter rewriter) =>
-        rewriter.Builder.CreateViewCast(
+    public override Value? Rewrite<TRewriter>(in TRewriter rewriter)
+    {
+        var source = rewriter.Rewrite(Source);
+        var targetElementType = rewriter.RewriteAs<TypeValue>(TargetElementType);
+        if (source is not null && source.Type is not ViewType)
+        {
+            // The source has already been lowered out of view form (e.g. by
+            // LowerViews rewriting views into {pointer, length} structures or
+            // raw pointers): emit the lowered equivalent of this cast.
+            if (source.Type is PointerType)
+            {
+                return rewriter.Builder.CreatePointerCast(
+                    Location,
+                    source,
+                    targetElementType);
+            }
+
+            var pointer = rewriter.Builder.CreateGetField(
+                Location,
+                source,
+                new FieldSpan(0));
+            var length = rewriter.Builder.CreateGetField(
+                Location,
+                source,
+                new FieldSpan(1));
+            var newPointer = rewriter.Builder.CreatePointerCast(
+                Location,
+                pointer,
+                targetElementType);
+            var sourceElementSize = rewriter.Builder.CreateLongSizeOf(
+                Location,
+                SourceElementType);
+            var targetElementSize = rewriter.Builder.CreateLongSizeOf(
+                Location,
+                targetElementType);
+            var newLength = rewriter.Builder.CreateArithmetic(
+                Location,
+                rewriter.Builder.CreateArithmetic(
+                    Location,
+                    length,
+                    sourceElementSize,
+                    BinaryArithmeticKind.Mul),
+                targetElementSize,
+                BinaryArithmeticKind.Div);
+            return rewriter.Builder.CreateDynamicStructure(
+                Location,
+                newPointer,
+                newLength);
+        }
+
+        return rewriter.Builder.CreateViewCast(
             Location,
-            rewriter.Rewrite(Source),
-            rewriter.RewriteAs<TypeValue>(TargetElementType));
+            source,
+            targetElementType);
+    }
 
     /// <inheritdoc cref="Value.ToPrefixString"/>
     protected override string ToPrefixString() => "vcast";

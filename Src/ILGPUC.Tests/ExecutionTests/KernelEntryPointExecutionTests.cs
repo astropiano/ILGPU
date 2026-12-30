@@ -54,4 +54,29 @@ public abstract class KernelEntryPointExecutionTests : ExecutionTestBase
             ["Kernels.Index3DKernel"],
             ["0", "1", "100", "101", "10000", "10001", "10100", "10101"]);
     }
+
+    [SkippableFact]
+    public async Task Index1DTailExtent_ProducesCorrectOutput()
+    {
+        // Extent 1027 = 13 * 79 never fills the last threadgroup: the
+        // dispatch must still cover the tail. Program prints the count of
+        // positions holding a wrong value, then the last element.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/KernelEntryPoint/Index1DTailExtent.cs",
+            ["Kernels.Index1DTailExtentKernel"],
+            ["0", "1027"]);
+    }
+
+    [SkippableFact]
+    public async Task Index1DParallelExtent_ProducesCorrectOutput()
+    {
+        // The CPU launcher runs lane chunks through Parallel.For once the
+        // chunk count hits 64. Four launches cover deep parallelism, the
+        // exact threshold, the serial fallback just below it, and a
+        // parallel tail chunk — each prints its wrong-element count.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/KernelEntryPoint/Index1DParallelExtent.cs",
+            ["Kernels.Index1DParallelKernel"],
+            ["0", "0", "0", "0"]);
+    }
 }

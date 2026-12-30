@@ -233,7 +233,12 @@ partial class CodeGenerator
                 return true;
 
             case ILInstructionType.Conv:
-                MakeConvert(instruction.GetArgumentAs<Type>(), instruction.Flags);
+                // conv.r.un carries a DependentTypeArguments — the target
+                // type depends on the stack-top source type.
+                var convTarget = instruction.Argument is DependentTypeArguments dep
+                    ? dep.DetermineType(Block.PeekBasicValueType(Location))
+                    : instruction.GetArgumentAs<Type>();
+                MakeConvert(convTarget, instruction.Flags);
                 return true;
 
             case ILInstructionType.Initobj:

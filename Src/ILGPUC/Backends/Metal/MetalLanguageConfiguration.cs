@@ -84,10 +84,28 @@ sealed class MetalLanguageConfiguration : LanguageConfiguration
         };
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Also emits the <c>ilgpu_atomic_cas</c> helpers used by
+    /// <see cref="MetalIntrinsicEmitter.EmitAtomicCAS"/>:
+    /// <c>atomic_compare_exchange_weak_explicit</c> returns <c>bool</c> and
+    /// writes the observed value into <c>*expected</c>, so a free function
+    /// is needed to satisfy the IR's old-value return semantics while
+    /// accepting arbitrary compare expressions.
+    /// </remarks>
     public override IEnumerable<string> GetHeaderIncludes()
     {
         yield return "#include <metal_stdlib>";
         yield return "using namespace metal;";
+        yield return "template <typename T> inline T ilgpu_atomic_cas(" +
+            "device atomic<T>* obj, T expected, T desired) {" +
+            " atomic_compare_exchange_weak_explicit(obj, &expected," +
+            " desired, memory_order_relaxed, memory_order_relaxed);" +
+            " return expected; }";
+        yield return "template <typename T> inline T ilgpu_atomic_cas(" +
+            "threadgroup atomic<T>* obj, T expected, T desired) {" +
+            " atomic_compare_exchange_weak_explicit(obj, &expected," +
+            " desired, memory_order_relaxed, memory_order_relaxed);" +
+            " return expected; }";
     }
 
     /// <inheritdoc/>
@@ -170,11 +188,28 @@ sealed class MetalLanguageConfiguration : LanguageConfiguration
             return lines.ToString().TrimEnd();
         }
 
-        // 1D: compute a linear index
+        // 1D: compute a linear index, then bounds-guard against the logical
+        // launch extent — the launcher dispatches ceil(extent/groupSize)
+        // threadgroups, so the padded tail threads must exit immediately.
         return $"  {typeName} {paramName} = " +
             $"({typeName})(threadgroup_position_in_grid.x * " +
-            $"threads_per_threadgroup.x + thread_position_in_threadgroup.x);";
+            $"threads_per_threadgroup.x + thread_position_in_threadgroup.x);\n" +
+            $"  if ({paramName} >= _ilgpu_extent) return;";
     }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Emits an <c>_ilgpu_extent</c> buffer parameter for 1-D kernels only.
+    /// <c>dispatchThreads:threadsPerThreadgroup:</c> drops a non-uniform tail
+    /// threadgroup on this platform, so 1-D kernels are launched with a
+    /// ceil-groups <c>dispatchThreadgroups:</c> call plus an early-exit guard.
+    /// Multi-dim and grouped kernels keep the original dispatch path.
+    /// </remarks>
+    public override string? EmitKernelExtentParam(
+        int bufferIndex, TypeValue indexType) =>
+        indexType is PrimitiveType
+            ? $"constant int& _ilgpu_extent [[buffer({bufferIndex})]]"
+            : null;
 
     /// <summary>
     /// Matches the flat field layout of <c>ILGPU.KernelIndex</c> —

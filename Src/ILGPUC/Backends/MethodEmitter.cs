@@ -15,6 +15,7 @@ using ILGPUC.IR.BasicBlockValues;
 using ILGPUC.IR.MethodValues;
 using ILGPUC.IR.ModuleValues;
 using ILGPUC.IR.PureValues;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
 namespace ILGPUC.Backends;
@@ -133,6 +134,36 @@ sealed class MethodEmitter(
             EmitParameter(param, isEntryPoint, ref bufferIndex);
         }
 
+        // Append an optional launch-extent parameter (Metal bounds guard for
+        // the padded tail threadgroup of ceil-groups dispatches).
+        if (isEntryPoint && method.Parameters.Count > 0)
+        {
+            var extentDecl = context.LanguageConfig.EmitKernelExtentParam(
+                bufferIndex, method.Parameters[0].Type);
+            if (extentDecl is not null)
+            {
+                if (!first) context.Write(", ");
+                first = false;
+                context.Write(extentDecl);
+                bufferIndex++;
+            }
+        }
+
+        // Scalar-1D index kernels on GPU backends get a trailing extent
+        // argument: launch grids overshoot to whole blocks, and the kernel
+        // guards threads past the user extent (see EmitMethodBody).
+        if (skipsIndex
+            && context.LanguageConfig.RequiresBoundsCheckParameter
+            && method.NumParameters > 0
+            && method.Parameters[0].Type is PrimitiveType)
+        {
+            if (!first) context.Write(", ");
+            first = false;
+            context.Write(
+                context.LanguageConfig.BoundsCheckParameterTypeName
+                + " param_extent");
+        }
+
         // Append language-specific built-in parameters (Metal thread position, etc.)
         if (isEntryPoint)
         {
@@ -193,6 +224,15 @@ sealed class MethodEmitter(
                 typeName, paramName, indexParam.Type);
             if (computation != null)
                 context.WriteLine(computation);
+
+            // Launch grids round up to whole blocks — threads with an index
+            // past the user extent must exit before touching views.
+            if (indexParam.Type is PrimitiveType
+                && context.LanguageConfig.RequiresBoundsCheckParameter)
+            {
+                context.WriteLine(
+                    $"  if ({paramName} >= ({typeName})param_extent) return;");
+            }
         }
 
         // Emit function-scoped globals (e.g. Metal thread/threadgroup arrays).
@@ -561,7 +601,76 @@ sealed class MethodEmitter(
                 break;
         }
 
+        // Structured loops evaluate the header's non-phi values only on
+        // passing iterations, while IR semantics evaluate the header once
+        // more on the exit edge with the final phi values. Variables bound
+        // to such values would read stale (pre-update) state after the
+        // loop — re-emit them when they are consumed outside the loop.
+        if (loopStmt.Loop.Headers.Length > 0)
+        {
+            EmitLoopExitHeaderValues(
+                loopStmt.Loop.Headers[0], loopStmt.Loop, placement);
+        }
+
         _currentLoop = previousLoop;
+    }
+
+    /// <summary>
+    /// Re-emits loop-header values that are consumed outside the loop.
+    /// A header value bound to a variable is evaluated inside the loop
+    /// body with the pre-update phi state; on the exit path the IR
+    /// evaluates it once more with the final (post-update) phi values.
+    /// Post-loop phi variables already hold those exit values, so
+    /// re-emitting the assignments here restores the correct values for
+    /// all uses dominated by the loop exit.
+    /// </summary>
+    private void EmitLoopExitHeaderValues(
+        BasicBlock header,
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
+        CodePlacement placement)
+    {
+        var placedBlock = placement.GetPlacedBlock(header);
+        foreach (var value in placedBlock)
+        {
+            if (value is PhiValue or Alloca || value.Type is VoidType)
+                continue;
+            if (!context.NeedsVariable(value))
+                continue;
+            if (!IsUsedOutsideLoop(value, loop))
+                continue;
+            EmitVariableAssignment(
+                value,
+                context.GetValueName(value),
+                expressionEmitter.EmitDefinition(value));
+        }
+    }
+
+    /// <summary>
+    /// Returns true if the given value is consumed — directly or through
+    /// (potentially inlined) intermediate values — by any value in a
+    /// block outside the given loop.
+    /// </summary>
+    private static bool IsUsedOutsideLoop(
+        Value value,
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop)
+    {
+        var pending = new Stack<Value>();
+        var visited = new HashSet<Value>();
+        pending.Push(value);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!visited.Add(current))
+                continue;
+            foreach (var use in current.Uses)
+            {
+                if (use.Target is BasicBlockValue target &&
+                    !loop.AllMembers.Contains(target.BasicBlock))
+                    return true;
+                pending.Push(use.Target);
+            }
+        }
+        return false;
     }
 
     /// <summary>

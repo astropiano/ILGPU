@@ -493,33 +493,11 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
             BasicValueType.Int64 => primitive.Int64Value.ToString() + "L",
             BasicValueType.Float16 =>
                 IntrinsicEmitter.EmitHalfConstant(primitive.Float16Value.RawValue),
-            BasicValueType.Float32 => FormatFloat(primitive.Float32Value) + "f",
-            BasicValueType.Float64 => FormatFloat(primitive.Float64Value),
+            BasicValueType.Float32 => context.LanguageConfig.FormatFloatConstant(primitive.Float32Value),
+            BasicValueType.Float64 => context.LanguageConfig.FormatDoubleConstant(primitive.Float64Value),
             _ => "0"
         };
         return new Emitted(text, Prec.Atom);
-    }
-
-    /// <summary>
-    /// Formats a float constant, handling NaN and infinity special cases.
-    /// </summary>
-    private static string FormatFloat(float value)
-    {
-        if (float.IsNaN(value)) return "NAN";
-        if (float.IsPositiveInfinity(value)) return "INFINITY";
-        if (float.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", CultureInfo.InvariantCulture);
-    }
-
-    /// <summary>
-    /// Formats a double constant, handling NaN and infinity special cases.
-    /// </summary>
-    private static string FormatFloat(double value)
-    {
-        if (double.IsNaN(value)) return "NAN";
-        if (double.IsPositiveInfinity(value)) return "INFINITY";
-        if (double.IsNegativeInfinity(value)) return "-INFINITY";
-        return value.ToString("F6", CultureInfo.InvariantCulture);
     }
 
     #endregion
@@ -544,17 +522,33 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
         if (simpleOp is not null)
         {
             // For sign-sensitive operators (>>, /, %), cast operands to the
-            // correct unsigned type when the operation is flagged unsigned
+            // correct unsigned type when the operation is flagged unsigned.
+            // The shift count must stay a signed int — C# rejects
+            // "uint >> uint" (unlike C-family languages).
             if (binary.IsUnsigned && IsSignSensitiveOperator(binary.Kind))
             {
                 left = EmitUnsignedCast(left, binary.ArithmeticBasicValueType);
-                right = EmitUnsignedCast(right, binary.ArithmeticBasicValueType);
+                right = binary.Kind == BinaryArithmeticKind.Shr
+                    ? EmitSignedIntCast(right)
+                    : EmitUnsignedCast(right, binary.ArithmeticBasicValueType);
             }
 
             var prec = GetOperatorPrecedence(simpleOp);
             var l = Parenthesize(left, prec);
             var r = Parenthesize(right, prec, isRightChild: true);
-            return new Emitted($"{l} {simpleOp} {r}", prec);
+            var text = $"{l} {simpleOp} {r}";
+            // An unsigned op produces an unsigned C# expression
+            // (e.g. "(uint)x >> 3" is uint) while declared variables use
+            // the signed primitive names — cast back to the declared type.
+            if (binary.IsUnsigned && IsSignSensitiveOperator(binary.Kind)
+                && binary.Type is PrimitiveType signedResult
+                && IsIntegerBasicValueType(signedResult.BasicValueType))
+            {
+                return new Emitted(
+                    $"({typeEmitter.GetTypeName(binary.Type)})({text})",
+                    Prec.Unary);
+            }
+            return new Emitted(text, prec);
         }
 
         // Special cases
@@ -629,11 +623,33 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
     };
 
     /// <summary>
+    /// Returns true if the basic value type is an integer type.
+    /// </summary>
+    private static bool IsIntegerBasicValueType(BasicValueType type) => type switch
+    {
+        BasicValueType.Int1 or BasicValueType.Int8 or BasicValueType.Int16
+            or BasicValueType.Int32 or BasicValueType.Int64 => true,
+        _ => false
+    };
+
+    /// <summary>
     /// Wraps an expression with a cast to the unsigned type.
     /// </summary>
     private Emitted EmitUnsignedCast(Emitted operand, ArithmeticBasicValueType type)
     {
         var typeName = typeEmitter.GetTypeName(type);
+        var inner = Parenthesize(operand, Prec.Unary);
+        return new Emitted($"({typeName}){inner}", Prec.Unary);
+    }
+
+    /// <summary>
+    /// Wraps an expression with a cast to a signed int — used for the
+    /// right-hand side of shift operators, which C# requires to be
+    /// <c>int</c> (a <c>uint</c> count fails to compile).
+    /// </summary>
+    private Emitted EmitSignedIntCast(Emitted operand)
+    {
+        var typeName = typeEmitter.GetTypeName(ArithmeticBasicValueType.Int32);
         var inner = Parenthesize(operand, Prec.Unary);
         return new Emitted($"({typeName}){inner}", Prec.Unary);
     }

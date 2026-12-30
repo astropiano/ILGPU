@@ -37,6 +37,8 @@ sealed class CPUMethodEmitter(
 {
     private int _maskCounter;
     private HashSet<PhiValue> _handledMergePhis = [];
+    private HashSet<(PhiValue, int)> _handledPhiArgs = [];
+    private readonly HashSet<string> _declaredVarNames = [];
 
     /// <summary>
     /// Gets the generation context.
@@ -66,12 +68,70 @@ sealed class CPUMethodEmitter(
     /// <summary>
     /// Emits a single vectorized method implementation.
     /// </summary>
+    /// <summary>
+    /// Whether the current module's entry point requires cooperative group
+    /// execution — one real thread per group member with working barriers,
+    /// shared memory, and warp primitives. Set when the entry point takes
+    /// a <c>KernelIndex</c> (grouped launch) and the module uses any
+    /// cross-thread facility that single-threaded lane emulation cannot
+    /// model correctly.
+    /// </summary>
+    private bool cooperative;
+
+    /// <summary>
+    /// Whether the emitted entry point requires cooperative group
+    /// execution — surfaced on <c>CodeGenerationResult</c> so the
+    /// launcher emitter can drive the grouped thread loop.
+    /// </summary>
+    public bool RequiresCooperativeExecution { get; private set; }
+
+    /// <summary>
+    /// Returns true when any method in the module uses shared memory,
+    /// barriers, or warp primitives — facilities that require real
+    /// cross-thread semantics for grouped launches.
+    /// </summary>
+    internal static bool ModuleNeedsCooperation(Module module)
+    {
+        foreach (var global in module.Globals)
+            if (global.AddressSpace == MemoryAddressSpace.Shared)
+                return true;
+        foreach (var method in module.Methods)
+        {
+            if (!method.HasImplementation)
+                continue;
+            foreach (var block in method.Blocks)
+            foreach (var (value, _) in block.BasicBlockValues)
+                if (value is Barrier or PredicateBarrier or WarpReduce
+                    or WarpScan or Shuffle)
+                    return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true when the entry point is a grouped
+    /// <c>KernelIndex</c> kernel whose group semantics require cooperative
+    /// execution.
+    /// </summary>
+    private bool IsCooperativeEntryPoint(Method method) =>
+        method == context.Module.EntryPoint
+        && method.Parameters.Count > 0
+        && method.Parameters[0].Type is StructureType st
+        && IsKernelIndexStructType(st)
+        && ModuleNeedsCooperation(context.Module);
+
     private void EmitVectorizedMethod(Method method)
     {
         _maskCounter = 0;
         _handledMergePhis = [];
+        _handledPhiArgs = [];
+        _declaredVarNames.Clear();
 
         bool isEntryPoint = method == context.Module.EntryPoint;
+        cooperative = isEntryPoint && IsCooperativeEntryPoint(method);
+        RequiresCooperativeExecution |= cooperative;
+        if (context.IntrinsicEmitter is CPUIntrinsicEmitter cpuIntrinsics)
+            cpuIntrinsics.Cooperative = cooperative;
 
         // Perform vectorization analysis — the entry point's first parameter
         // (the thread index) is vectorized, mapping to per-lane laneIdx.
@@ -108,9 +168,23 @@ sealed class CPUMethodEmitter(
             context.WriteLine();
         }
 
-        // Add kernel attribute for entry point
+        // Emit the per-group execution context (shared memory, barriers,
+        // warp scratch) before the cooperative entry point method
+        if (cooperative)
+        {
+            EmitGroupContextClass();
+            context.WriteLine();
+        }
+
+        // Add kernel attribute for entry point — plus AggressiveOptimization
+        // so the body JITs at full tier; Launch already carries it and the
+        // entry point does all the actual work.
         if (isEntryPoint)
+        {
+            context.WriteLine(
+                "[MethodImpl(MethodImplOptions.AggressiveOptimization)]");
             context.Write(context.LanguageConfig.KernelAttribute + " ");
+        }
 
         // Emit method signature (uses original parameter names)
         EmitMethodSignature(method, analysis);
@@ -226,6 +300,8 @@ sealed class CPUMethodEmitter(
         {
             if (!first)
                 context.Write(", ");
+            if (cooperative)
+                context.Write("GroupContext _ctx, ");
             if (poolBuffers && BufferPool != null)
                 context.Write("BufferPool pool");
             else
@@ -434,6 +510,16 @@ sealed class CPUMethodEmitter(
 
         foreach (var global in context.Module.Globals)
         {
+            // In cooperative mode, shared-memory globals live on the
+            // per-group context — one allocation shared by all threads
+            // of the group — rather than a per-invocation stackalloc.
+            if (cooperative
+                && global.AddressSpace == MemoryAddressSpace.Shared)
+            {
+                context.SetValueName(global, $"_ctx.Shared_{global.Id}");
+                continue;
+            }
+
             var elemSize = global.AllocType.Size;
             var arrayLen = global.ArrayLength?.Int32Value ?? 1;
             var totalSize = arrayLen * elemSize;
@@ -468,6 +554,260 @@ sealed class CPUMethodEmitter(
         }
         if (hasGlobals)
             context.WriteLine();
+
+        // Cooperative entry points get a scalar thread-id local used by
+        // the warp/sync helpers on the group context. It is the group
+        // index field of the KernelIndex parameter ({i64 grid, i32 tid}).
+        if (cooperative && context.Module.EntryPoint.Parameters.Count > 0)
+        {
+            var param0 = context.Module.EntryPoint.Parameters[0];
+            context.WriteLine(
+                $"var _tid = {context.GetValueName(param0)}.Field1;");
+            context.WriteLine();
+        }
+    }
+
+    /// <summary>
+    /// Emits the <c>GroupContext</c> sealed class inside the kernel static
+    /// class for cooperative kernels. The context is allocated once per
+    /// group by the launcher and carries the group's real barrier,
+    /// per-warp barriers + scratch for warp primitives, and the group's
+    /// shared-memory allocations (unmanaged memory, freed on Dispose).
+    /// </summary>
+    private void EmitGroupContextClass()
+    {
+        var config = (CPULanguageConfiguration)context.LanguageConfig;
+
+        // Collect shared-memory globals needing per-group storage
+        var sharedGlobals = new List<(string FieldName, string ElemType, int Length)>();
+        foreach (var global in context.Module.Globals)
+        {
+            if (global.AddressSpace != MemoryAddressSpace.Shared)
+                continue;
+            var arrayLen = global.ArrayLength?.Int32Value ?? 1;
+            string elemType;
+            if (global.AllocType is PrimitiveType pt)
+                elemType = config.GetPrimitiveTypeName(pt.BasicValueType);
+            else if (global.AllocType is StructureType st)
+                elemType = $"struct_{st.Id}";
+            else
+                elemType = "byte";
+            sharedGlobals.Add(($"Shared_{global.Id}", elemType, arrayLen));
+        }
+
+        context.WriteLine("public sealed class GroupContext : IDisposable");
+        context.OpenScope();
+
+        context.WriteLine(
+            "public readonly System.Threading.Barrier Barrier;");
+        context.WriteLine("public readonly int GroupSize;");
+        context.WriteLine("public readonly int WarpSize;");
+        context.WriteLine(
+            "private readonly System.Threading.Barrier[] _warpBarriers;");
+        context.WriteLine(
+            "private readonly System.Collections.Concurrent." +
+            "ConcurrentDictionary<(int, System.Type), object> _warpScratch " +
+            "= new();");
+        context.WriteLine(
+            "private readonly System.Collections.Concurrent." +
+            "ConcurrentDictionary<System.Type, object> _groupScratch = new();");
+        context.WriteLine("private readonly nint[] _allocations;");
+        foreach (var (fieldName, elemType, _) in sharedGlobals)
+            context.WriteLine(
+                $"public CPURuntimeView<{elemType}> {fieldName};");
+        context.WriteLine();
+
+        // Constructor — allocate shared storage + barriers
+        context.WriteLine(
+            "public unsafe GroupContext(int groupSize, int warpSize)");
+        context.OpenScope();
+        context.WriteLine(
+            "Barrier = new System.Threading.Barrier(groupSize);");
+        context.WriteLine("GroupSize = groupSize;");
+        context.WriteLine("WarpSize = warpSize;");
+        context.WriteLine(
+            "int _warps = (groupSize + warpSize - 1) / warpSize;");
+        context.WriteLine(
+            "_warpBarriers = new System.Threading.Barrier[_warps];");
+        context.WriteLine("for (int _w = 0; _w < _warps; _w++)");
+        context.WriteLine(
+            "    _warpBarriers[_w] = new System.Threading.Barrier(" +
+            "Math.Min(warpSize, groupSize - _w * warpSize));");
+        context.WriteLine(
+            $"_allocations = new nint[{sharedGlobals.Count}];");
+        for (int i = 0; i < sharedGlobals.Count; i++)
+        {
+            var (fieldName, elemType, length) = sharedGlobals[i];
+            context.WriteLine(
+                $"{fieldName} = Alloc<{elemType}>({length}, {i});");
+        }
+        context.CloseScope();
+        context.WriteLine();
+
+        // Shared-memory allocator (unmanaged, tracked for Dispose)
+        context.WriteLine(
+            "private unsafe CPURuntimeView<T> Alloc<T>" +
+            "(long length, int slot) where T : unmanaged");
+        context.OpenScope();
+        context.WriteLine(
+            "var _ptr = (T*)NativeMemory.AllocZeroed(" +
+            "(nuint)(length * (long)sizeof(T)));");
+        context.WriteLine("_allocations[slot] = (nint)_ptr;");
+        context.WriteLine("return new CPURuntimeView<T>(_ptr, length);");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Scratch buffers — atomic per-(warp, T) lookup so racing first
+        // callers of a warp all land on one shared array.
+        context.WriteLine(
+            "private T[] WarpBuf<T>(int _w) =>");
+        context.WriteLine(
+            "    (T[])_warpScratch.GetOrAdd((_w, typeof(T)), " +
+            "_ => new T[WarpSize]);");
+        context.WriteLine(
+            "private T[] GroupBuf<T>() =>");
+        context.WriteLine(
+            "    (T[])_groupScratch.GetOrAdd(typeof(T), " +
+            "_ => new T[GroupSize]);");
+        context.WriteLine();
+
+        // Warp reduce core — scratch write, warp barrier, serial reduce,
+        // second barrier so the buffer is not overwritten while read.
+        context.WriteLine(
+            "private T WarpReduce<T>(T value, int tid, " +
+            "Func<T, T, T> op, T identity)");
+        context.OpenScope();
+        context.WriteLine("int _warp = tid / WarpSize;");
+        context.WriteLine("int _lane = tid - _warp * WarpSize;");
+        context.WriteLine("var _buf = WarpBuf<T>(_warp);");
+        context.WriteLine("_buf[_lane] = value;");
+        context.WriteLine("var _b = _warpBarriers[_warp];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("T _acc = identity;");
+        context.WriteLine(
+            "for (int _i = 0; _i < _b.ParticipantCount; _i++)");
+        context.WriteLine("    _acc = op(_acc, _buf[_i]);");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("return _acc;");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Per-kind reduce helpers
+        context.WriteLine(
+            "public T WarpReduceAdd<T>(T value, int tid) " +
+            "where T : System.Numerics.IAdditionOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a + b, " +
+            "T.AdditiveIdentity);");
+        context.WriteLine(
+            "public T WarpReduceMul<T>(T value, int tid) " +
+            "where T : System.Numerics.IMultiplyOperators<T, T, T>, " +
+            "System.Numerics.IMultiplicativeIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a * b, " +
+            "T.MultiplicativeIdentity);");
+        context.WriteLine(
+            "public T WarpReduceMin<T>(T value, int tid) " +
+            "where T : System.Numerics.INumber<T>, " +
+            "System.Numerics.IMinMaxValue<T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => T.Min(a, b), " +
+            "T.MaxValue);");
+        context.WriteLine(
+            "public T WarpReduceMax<T>(T value, int tid) " +
+            "where T : System.Numerics.INumber<T>, " +
+            "System.Numerics.IMinMaxValue<T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => T.Max(a, b), " +
+            "T.MinValue);");
+        context.WriteLine(
+            "public T WarpReduceAnd<T>(T value, int tid) " +
+            "where T : System.Numerics.IBitwiseOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a & b, " +
+            "~T.AdditiveIdentity);");
+        context.WriteLine(
+            "public T WarpReduceOr<T>(T value, int tid) " +
+            "where T : System.Numerics.IBitwiseOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a | b, " +
+            "T.AdditiveIdentity);");
+        context.WriteLine(
+            "public T WarpReduceXor<T>(T value, int tid) " +
+            "where T : System.Numerics.IBitwiseOperators<T, T, T>, " +
+            "System.Numerics.IAdditiveIdentity<T, T> =>");
+        context.WriteLine(
+            "    WarpReduce(value, tid, static (a, b) => a ^ b, " +
+            "T.AdditiveIdentity);");
+        context.WriteLine();
+
+        // Warp shuffle — barrier-backed value exchange within the warp
+        context.WriteLine(
+            "public T WarpShuffle<T>(T value, int origin, int tid)");
+        context.OpenScope();
+        context.WriteLine("int _warp = tid / WarpSize;");
+        context.WriteLine("int _lane = tid - _warp * WarpSize;");
+        context.WriteLine("var _buf = WarpBuf<T>(_warp);");
+        context.WriteLine("_buf[_lane] = value;");
+        context.WriteLine("var _b = _warpBarriers[_warp];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("T _r = _buf[origin];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("return _r;");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Warp scan — prefix reduce over the warp's scratch buffer
+        context.WriteLine(
+            "public T WarpScan<T>(T value, int tid, " +
+            "Func<T, T, T> op, T identity, bool inclusive)");
+        context.OpenScope();
+        context.WriteLine("int _warp = tid / WarpSize;");
+        context.WriteLine("int _lane = tid - _warp * WarpSize;");
+        context.WriteLine("var _buf = WarpBuf<T>(_warp);");
+        context.WriteLine("_buf[_lane] = value;");
+        context.WriteLine("var _b = _warpBarriers[_warp];");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("T _acc = identity;");
+        context.WriteLine(
+            "int _n = inclusive ? _lane + 1 : _lane;");
+        context.WriteLine("for (int _i = 0; _i < _n; _i++)");
+        context.WriteLine("    _acc = op(_acc, _buf[_i]);");
+        context.WriteLine("_b.SignalAndWait();");
+        context.WriteLine("return _acc;");
+        context.CloseScope();
+        context.WriteLine();
+
+        // Group broadcast — group-wide scratch + group barrier
+        context.WriteLine(
+            "public T GroupBroadcast<T>(T value, int origin, int tid)");
+        context.OpenScope();
+        context.WriteLine("var _buf = GroupBuf<T>();");
+        context.WriteLine("_buf[tid] = value;");
+        context.WriteLine("Barrier.SignalAndWait();");
+        context.WriteLine("T _r = _buf[origin];");
+        context.WriteLine("Barrier.SignalAndWait();");
+        context.WriteLine("return _r;");
+        context.CloseScope();
+        context.WriteLine();
+
+        context.WriteLine("public void Dispose()");
+        context.OpenScope();
+        context.WriteLine("Barrier.Dispose();");
+        context.WriteLine(
+            "foreach (var _b in _warpBarriers) _b.Dispose();");
+        context.WriteLine("unsafe");
+        context.OpenScope();
+        context.WriteLine("foreach (var _p in _allocations)");
+        context.WriteLine(
+            "    if (_p != 0) NativeMemory.Free((void*)_p);");
+        context.CloseScope();
+        context.CloseScope();
+
+        context.CloseScope(); // class GroupContext
     }
 
     /// <summary>
@@ -538,7 +878,10 @@ sealed class CPUMethodEmitter(
         EmitLineDirective(method.EntryBlock.Location);
 
         // Create expression emitter
-        var expressionEmitter = new CPUExpressionEmitter(context, analysis);
+        var expressionEmitter = new CPUExpressionEmitter(context, analysis)
+        {
+            Cooperative = cooperative,
+        };
 
         // Set up broadcast name overrides for pooled mode. The emitter
         // constructs broadcast names as "_bcast_tmp_{value.Id}"; the
@@ -654,6 +997,11 @@ sealed class CPUMethodEmitter(
 
                 var varName = context.GetValueName(value);
 
+                // A value placed in more than one block reaches this pass
+                // twice — declare its storage only once.
+                if (!_declaredVarNames.Add(varName))
+                    continue;
+
                 // In pooled mode, redirect pooled values to their pool names
                 if (isPooledEntryPoint
                     && BufferPool!.ValueAssignments.TryGetValue(
@@ -697,6 +1045,15 @@ sealed class CPUMethodEmitter(
                     context.WriteLine(
                         $"var {varName} = new struct_{st2.Id}[SIMDWidth];");
                 }
+                else if (!analysis.IsScalar(value))
+                {
+                    // Vectorized value of a non-primitive type not covered
+                    // above (view fields, GetField results, etc.) — per-lane
+                    // array storage like every other vectorized value.
+                    var typeName = analysis.GetTypeName(value, config);
+                    context.WriteLine(
+                        $"var {varName} = new {typeName}[SIMDWidth];");
+                }
                 else
                 {
                     // Fallback: typed declaration with default initializer
@@ -730,6 +1087,19 @@ sealed class CPUMethodEmitter(
                             $"new {bcastType}[SIMDWidth];");
                     }
                 }
+                else if (value is UnaryArithmeticValue unary
+                    && unary.Kind == UnaryArithmeticKind.Rcp
+                    && !analysis.IsScalar(unary))
+                {
+                    // Vectorized Rcp lowers to Broadcast(1) + Divide —
+                    // declare the broadcast temp.
+                    var bcastType = unary.Type is PrimitiveType upt
+                        ? config.GetPrimitiveTypeName(upt.BasicValueType)
+                        : "float";
+                    context.WriteLine(
+                        $"var _bcast_tmp_{value.Id} = " +
+                        $"new {bcastType}[SIMDWidth];");
+                }
                 else if (value is CompareValue cmp && !analysis.IsScalar(cmp))
                 {
                     bool lScalar = analysis.IsScalar(cmp.Left);
@@ -737,9 +1107,7 @@ sealed class CPUMethodEmitter(
                     if (lScalar != rScalar)
                     {
                         // Broadcast temp uses the operand type, not bool
-                        var operandType = cmp.Left.Type is PrimitiveType cpt
-                            ? config.GetPrimitiveTypeName(cpt.BasicValueType)
-                            : "int";
+                        var operandType = VectorizationAnalysis.GetVectorElemTypeName(cmp.Left.Type, config);
                         context.WriteLine(
                             $"var _bcast_tmp_{value.Id} = " +
                             $"new {operandType}[SIMDWidth];");
@@ -896,7 +1264,7 @@ sealed class CPUMethodEmitter(
         foreach (var value in placedBlock)
         {
             if (value is PhiValue phi)
-                EmitPhiValue(phi, analysis);
+                EmitPhiValue(phi, analysis, expressionEmitter);
         }
 
         // Emit all non-phi values
@@ -933,9 +1301,16 @@ sealed class CPUMethodEmitter(
             // assignments (x = ...) instead of declarations (var x = ...).
             // Skip scalar PureValues — they should be inlined, not
             // assigned to variables (marking them breaks exit-block
-            // uses that expect inline resolution).
+            // uses that expect inline resolution). Also skip value kinds
+            // the declaration pass never declares (fused LEAs, index
+            // values, NewView-on-Global) — marking them would emit an
+            // undeclared variable name at their use sites.
             if (forceNeedsVariable && value.Type is not VoidType
-                && !(value is PureValue && analysis.IsScalar(value)))
+                && !(value is PureValue && analysis.IsScalar(value))
+                && !(value is LoadElementAddress lea && IsLeaFusable(lea))
+                && !(value is NewView nv && nv.Pointer is Global)
+                && value is not (GroupIndexValue or SubGroupIndexValue
+                    or SubGroupLaneIndexValue))
                 context.MarkNeedsVariable(value);
             EmitValue(value, analysis, expressionEmitter);
         }
@@ -1010,7 +1385,10 @@ sealed class CPUMethodEmitter(
     /// Emits a phi value. Phis handled via Select in branch emitters are skipped;
     /// others fall back to a simple first-source assignment.
     /// </summary>
-    private void EmitPhiValue(PhiValue phi, VectorizationAnalysis analysis)
+    private void EmitPhiValue(
+        PhiValue phi,
+        VectorizationAnalysis analysis,
+        CPUExpressionEmitter expressionEmitter)
     {
         // Phis in if-statement merge blocks are already handled by
         // EmitPhiSelectsForBranch; no assignment needed here.
@@ -1022,6 +1400,20 @@ sealed class CPUMethodEmitter(
 
         var varName = context.GetValueName(phi);
         var arg = phi.Arguments[0];
+
+        // A non-scalar argument without a materialized variable cannot
+        // be inlined as a scalar expression — emit the operation
+        // directly into the phi's storage.
+        if (arg is not PrimitiveValue and not PhiValue
+            && arg is Value<Method> methodArg
+            && !context.NeedsVariable(arg)
+            && !analysis.IsScalar(arg)
+            && !analysis.IsScalar(phi))
+        {
+            context.SetValueName(arg, varName);
+            EmitValue(methodArg, analysis, expressionEmitter);
+            return;
+        }
 
         // Resolve the incoming value — PrimitiveValues and other
         // inlined values need the expression emitter, not GetValueName
@@ -1037,16 +1429,59 @@ sealed class CPUMethodEmitter(
         if (!analysis.IsScalar(phi) && analysis.IsScalar(arg))
         {
             var config = (CPULanguageConfiguration)context.LanguageConfig;
-            var elemType = phi.Type is PrimitiveType pt
-                ? config.GetPrimitiveTypeName(pt.BasicValueType)
-                : "int";
+            var elemType = VectorizationAnalysis.GetVectorElemTypeName(
+                phi.Type, config);
             context.WriteLine(
                 $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
                 $"{varName}, {source});");
         }
         else
         {
-            context.WriteLine($"{varName} = {source};");
+            EmitPhiArgAssignment(
+                varName, analysis.IsScalar(phi), arg, analysis,
+                exprEmitter, expressionEmitter);
+        }
+    }
+
+    /// <summary>
+    /// Emits a phi/copy assignment <c>dst = src</c>. When the source is a
+    /// pooled vector value the assignment must copy the buffer contents —
+    /// a reference assignment would alias the two pool slots, so in-place
+    /// mutation of one buffer would silently corrupt the other.
+    /// </summary>
+    private void EmitPhiArgAssignment(
+        string dst,
+        bool dstIsScalar,
+        Value arg,
+        VectorizationAnalysis analysis,
+        ExpressionEmitter exprEmitter,
+        CPUExpressionEmitter expressionEmitter)
+    {
+        // Non-scalar op without its own variable — emit it into dst.
+        if (!dstIsScalar
+            && arg is not PrimitiveValue and not PhiValue and not Parameter
+            && arg is Value<Method> methodArg
+            && !context.NeedsVariable(arg)
+            && !analysis.IsScalar(arg))
+        {
+            context.SetValueName(arg, dst);
+            EmitValue(methodArg, analysis, expressionEmitter);
+            return;
+        }
+
+        string src = arg is PrimitiveValue || !context.NeedsVariable(arg)
+            ? exprEmitter.EmitExpression(arg)
+            : context.GetValueName(arg);
+
+        if (!analysis.IsScalar(arg))
+        {
+            context.WriteLine(dstIsScalar
+                ? $"{dst} = {src}[0];"
+                : $"System.Array.Copy({src}, {dst}, SIMDWidth);");
+        }
+        else
+        {
+            context.WriteLine($"{dst} = {src};");
         }
     }
 
@@ -1093,6 +1528,10 @@ sealed class CPUMethodEmitter(
                 expressionEmitter.EmitAtomic(atomic);
                 break;
 
+            case AtomicCAS cas:
+                expressionEmitter.EmitAtomicCAS(cas);
+                break;
+
             case ConvertValue convert:
                 expressionEmitter.EmitConvert(convert);
                 break;
@@ -1118,7 +1557,7 @@ sealed class CPUMethodEmitter(
                 break;
 
             case Predicate predicate
-                when !analysis.IsScalar(predicate.Condition):
+                when !analysis.IsScalar(predicate):
                 expressionEmitter.EmitPredicate(predicate);
                 break;
 
@@ -1280,18 +1719,84 @@ sealed class CPUMethodEmitter(
             context.OpenScope();
             var sb = new System.Text.StringBuilder();
             sb.Append($"{varName}[_si] = new {typeName} {{ ");
+            var svExprEmitter =
+                new ExpressionEmitter(context, new TypeEmitter(context));
             for (int i = 0; i < sv.Count; i++)
             {
                 if (i > 0) sb.Append(", ");
                 var fieldName = StructureType.GetFieldName(i);
-                var fieldVal = context.GetValueName(sv.Values[i]);
-                if (analysis.IsScalar(sv.Values[i]))
+                var fv = sv.Values[i];
+                // Scalar fields may be inlined PureValues with no
+                // materialized variable — emit them as expressions.
+                var fieldVal = analysis.IsScalar(fv)
+                    && (!context.NeedsVariable(fv) || fv is PrimitiveValue)
+                    ? svExprEmitter.EmitExpression(fv)
+                    : context.GetValueName(fv);
+                if (analysis.IsScalar(fv))
                     sb.Append($"{fieldName} = {fieldVal}");
                 else
                     sb.Append($"{fieldName} = {fieldVal}[_si]");
             }
             sb.Append(" };");
             context.WriteLine(sb.ToString());
+            context.CloseScope();
+            return;
+        }
+
+        // Vectorized GetField: extract the field per lane from a
+        // vectorized struct value into a field-typed array.
+        if (value is GetField vgf && !analysis.IsScalar(vgf))
+        {
+            var srcName = context.GetValueName(vgf.Source);
+            context.WriteLine(
+                "for (int _si = 0; _si < SIMDWidth; _si++)");
+            context.OpenScope();
+            if (vgf.FieldSpan.Span > 1 && vgf.Type is StructureType subSt)
+            {
+                var subTypeName =
+                    new TypeEmitter(context).GetTypeName(subSt);
+                var sb2 = new System.Text.StringBuilder(
+                    $"{varName}[_si] = new {subTypeName} {{ ");
+                for (int i = 0; i < vgf.FieldSpan.Span; i++)
+                {
+                    if (i > 0) sb2.Append(", ");
+                    sb2.Append(
+                        $"{StructureType.GetFieldName(i)} = " +
+                        $"{srcName}[_si]." +
+                        $"{StructureType.GetFieldName(vgf.FieldSpan.Index + i)}");
+                }
+                sb2.Append(" };");
+                context.WriteLine(sb2.ToString());
+            }
+            else
+            {
+                context.WriteLine(
+                    $"{varName}[_si] = {srcName}[_si]." +
+                    $"{StructureType.GetFieldName(vgf.FieldSpan.Index)};");
+            }
+            context.CloseScope();
+            return;
+        }
+
+        // Vectorized SubView: construct the sub-view per lane. Scalar
+        // operands emit once as expressions; vectorized operands index.
+        if (value is SubView vsv && !analysis.IsScalar(vsv))
+        {
+            var vExprEmitter =
+                new ExpressionEmitter(context, new TypeEmitter(context));
+            string LaneOperand(Value operand) =>
+                analysis.IsScalar(operand)
+                    ? vExprEmitter.EmitExpression(operand)
+                    : $"{context.GetValueName(operand)}[_si]";
+            var srcOperand = LaneOperand(vsv.Source);
+            var offOperand = LaneOperand(vsv.Offset);
+            var lenOperand = LaneOperand(vsv.Length);
+            context.WriteLine(
+                "for (int _si = 0; _si < SIMDWidth; _si++)");
+            context.OpenScope();
+            context.WriteLine(
+                $"{varName}[_si] = {srcOperand}.SubView(" +
+                $"{offOperand}, {lenOperand});");
             context.CloseScope();
             return;
         }
@@ -1368,7 +1873,7 @@ sealed class CPUMethodEmitter(
                     ifStmt.TrueBranch, placement, analysis, expressionEmitter);
                 if (ifStmt.MergeBlock != null)
                     EmitScalarPhiAssignments(
-                        ifStmt.MergeBlock, sTrueBlocks, analysis);
+                        ifStmt.MergeBlock, sTrueBlocks, analysis, expressionEmitter);
                 context.CloseScope();
 
                 if (ifStmt.FalseBranch.Elements.Count > 0)
@@ -1379,7 +1884,7 @@ sealed class CPUMethodEmitter(
                         ifStmt.FalseBranch, placement, analysis, expressionEmitter);
                     if (ifStmt.MergeBlock != null)
                         EmitScalarPhiAssignments(
-                            ifStmt.MergeBlock, sFalseBlocks, analysis);
+                            ifStmt.MergeBlock, sFalseBlocks, analysis, expressionEmitter);
                     context.CloseScope();
                 }
             }
@@ -1413,7 +1918,11 @@ sealed class CPUMethodEmitter(
         EmitControlFlow(
             ifStmt.TrueBranch, placement, analysis, expressionEmitter);
         if (ifStmt.MergeBlock != null)
-            EmitPhiSelectsForBranch(ifStmt.MergeBlock, trueBlocks, am, analysis);
+        {
+            EmitPhiSelectsForBranch(
+                ifStmt.MergeBlock, trueBlocks, ifStmt.Block,
+                isTrueBranch: true, am, analysis);
+        }
         context.CloseScope();
 
         // False branch: activeMask = savedMask & !mask
@@ -1426,9 +1935,21 @@ sealed class CPUMethodEmitter(
             context.OpenScope();
             EmitControlFlow(
                 ifStmt.FalseBranch, placement, analysis, expressionEmitter);
-            if (ifStmt.MergeBlock != null)
-                EmitPhiSelectsForBranch(ifStmt.MergeBlock, falseBlocks, am, analysis);
             context.CloseScope();
+        }
+        if (ifStmt.MergeBlock != null &&
+            (ifStmt.FalseBranch.Elements.Count > 0 ||
+             HasMergePhiSourceFrom(ifStmt.MergeBlock, ifStmt.Block)))
+        {
+            // For an empty false branch the condition block jumps to the
+            // merge directly — phi arguments sourced from it still need a
+            // Select under the false-lane mask.
+            context.WriteLine(
+                $"CPUVectorIntrinsics.AndNotMask(" +
+                $"{am}, {savedMask}, {mask});");
+            EmitPhiSelectsForBranch(
+                ifStmt.MergeBlock, falseBlocks, ifStmt.Block,
+                isTrueBranch: false, am, analysis);
         }
 
         // Restore mask
@@ -1467,15 +1988,16 @@ sealed class CPUMethodEmitter(
 
             if (!analysis.IsScalar(phi) && analysis.IsScalar(preHeader))
             {
-                var et = phi.Type is PrimitiveType pt
-                    ? wConfig.GetPrimitiveTypeName(pt.BasicValueType) : "int";
+                var et = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, wConfig);
                 context.WriteLine(
                     $"CPUVectorIntrinsics.Broadcast<{et}>(" +
                     $"{phiVar}, {initVal});");
             }
             else
             {
-                context.WriteLine($"{phiVar} = {initVal};");
+                EmitPhiArgAssignment(
+                    phiVar, analysis.IsScalar(phi), preHeader, analysis,
+                    wExprEmitter, expressionEmitter);
             }
             _handledMergePhis.Add(phi);
         }
@@ -1514,7 +2036,13 @@ sealed class CPUMethodEmitter(
 
         // Emit back-edge Selects for loop-carried phis (am = continuing lanes)
         EmitLoopPhiBackEdges(
-            loopPhis, analysis, wConfig, wExprEmitter, am);
+            loopPhis, analysis, wConfig, wExprEmitter, expressionEmitter, am);
+
+        // Capture breaker conditions before the header re-emission
+        // overwrites their buffers with next-iteration values — the
+        // break-exclusion below must test what the body actually saw.
+        var savedBreakConds = EmitSaveBreakConditions(
+            whileLoop.Loop, headerBlock, analysis, maskId);
 
         // Re-compute header values for next iteration's condition.
         // forceNeedsVariable avoids re-declaring with 'var'.
@@ -1539,7 +2067,9 @@ sealed class CPUMethodEmitter(
             // CompareValues besides the loop condition. These represent
             // break/continue conditions from inner branches. Exclude
             // breaking lanes from the continuation mask.
-            EmitBreakExclusion(whileLoop.Loop, headerBlock, analysis, am);
+            EmitBreakExclusion(
+                whileLoop.Loop, headerBlock, analysis, am,
+                savedBreakConds);
 
             context.WriteLine(
                 $"if (!CPUVectorIntrinsics.Any({am})) break;");
@@ -1593,15 +2123,16 @@ sealed class CPUMethodEmitter(
             // Broadcast scalar init to vectorized phi target
             if (!analysis.IsScalar(phi) && analysis.IsScalar(preHeader))
             {
-                var et = phi.Type is PrimitiveType pt
-                    ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
+                var et = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, config);
                 context.WriteLine(
                     $"CPUVectorIntrinsics.Broadcast<{et}>(" +
                     $"{phiVar}, {initVal});");
             }
             else
             {
-                context.WriteLine($"{phiVar} = {initVal};");
+                EmitPhiArgAssignment(
+                    phiVar, analysis.IsScalar(phi), preHeader, analysis,
+                    exprEmitter, expressionEmitter);
             }
             _handledMergePhis.Add(phi);
         }
@@ -1611,15 +2142,17 @@ sealed class CPUMethodEmitter(
         if (!analysis.IsScalar(inductionVar.Phi)
             && analysis.IsScalar(inductionVar.InitialValue))
         {
-            var et = inductionVar.Phi.Type is PrimitiveType ipt
-                ? config.GetPrimitiveTypeName(ipt.BasicValueType) : "int";
+            var et = VectorizationAnalysis.GetVectorElemTypeName(inductionVar.Phi.Type, config);
             context.WriteLine(
                 $"CPUVectorIntrinsics.Broadcast<{et}>(" +
                 $"{varName}, {initial});");
         }
         else
         {
-            context.WriteLine($"{varName} = {initial};");
+            EmitPhiArgAssignment(
+                varName, analysis.IsScalar(inductionVar.Phi),
+                inductionVar.InitialValue, analysis, exprEmitter,
+                expressionEmitter);
         }
 
         // Identify the header block — its values compute the loop condition.
@@ -1658,15 +2191,14 @@ sealed class CPUMethodEmitter(
 
         // Emit back-edge Selects for non-induction loop-carried phis
         EmitLoopPhiBackEdges(
-            loopPhis, analysis, config, exprEmitter, am);
+            loopPhis, analysis, config, exprEmitter, expressionEmitter, am);
 
         // Emit induction variable increment
         var step = exprEmitter.EmitExpression(inductionVar.StepValue);
         if (!analysis.IsScalar(inductionVar.Phi))
         {
             // Vectorized induction variable: use CPUMathIntrinsics
-            var indType = inductionVar.Phi.Type is PrimitiveType ipt2
-                ? config.GetPrimitiveTypeName(ipt2.BasicValueType) : "int";
+            var indType = VectorizationAnalysis.GetVectorElemTypeName(inductionVar.Phi.Type, config);
             var bcastStep = $"_step_{maskId}";
             context.WriteLine(
                 $"var {bcastStep} = new {indType}[SIMDWidth];");
@@ -1683,6 +2215,12 @@ sealed class CPUMethodEmitter(
             var incrementOp = inductionVar.IsIncrement ? "+=" : "-=";
             context.WriteLine($"{varName} {incrementOp} {step};");
         }
+
+        // Capture breaker conditions before the header re-emission
+        // overwrites their buffers with next-iteration values — the
+        // break-exclusion below must test what the body actually saw.
+        var savedBreakConds = EmitSaveBreakConditions(
+            forLoop.Loop, headerBlock, analysis, maskId);
 
         // Re-compute header values for next iteration's condition.
         // forceNeedsVariable avoids re-declaring with 'var'.
@@ -1712,9 +2250,7 @@ sealed class CPUMethodEmitter(
                         continue; // scalar phis already captured
                     var phiVar = context.GetValueName(phi);
                     var newVal = context.GetValueName(backEdge);
-                    var selType = phi.Type is PrimitiveType spt2
-                        ? config.GetPrimitiveTypeName(spt2.BasicValueType)
-                        : "int";
+                    var selType = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, config);
                     // Capture final values for ALL active lanes (including
                     // those about to break). Break lanes keep this value;
                     // continuing lanes will overwrite at the next Select.
@@ -1724,7 +2260,9 @@ sealed class CPUMethodEmitter(
                 }
             }
 
-            EmitBreakExclusion(forLoop.Loop, headerBlock, analysis, am);
+            EmitBreakExclusion(
+                forLoop.Loop, headerBlock, analysis, am,
+                savedBreakConds);
 
             context.WriteLine(
                 $"if (!CPUVectorIntrinsics.Any({am})) break;");
@@ -1756,12 +2294,15 @@ sealed class CPUMethodEmitter(
         var am = CPUExpressionEmitter.ActiveMaskName;
 
         // Pre-loop phi initialization
+        var typeEmitter = new TypeEmitter(context);
+        var exprEmitter = new ExpressionEmitter(context, typeEmitter);
         var loopPhis = GetLoopNonInductionPhis(doWhileLoop);
         foreach (var (phi, preHeader, _) in loopPhis)
         {
             var phiVar = context.GetValueName(phi);
-            var initVal = context.GetValueName(preHeader);
-            context.WriteLine($"{phiVar} = {initVal};");
+            EmitPhiArgAssignment(
+                phiVar, analysis.IsScalar(phi), preHeader, analysis,
+                exprEmitter, expressionEmitter);
             _handledMergePhis.Add(phi);
         }
 
@@ -1784,8 +2325,7 @@ sealed class CPUMethodEmitter(
         {
             var phiVar = context.GetValueName(phi);
             var newVal = context.GetValueName(backEdge);
-            var selT = phi.Type is PrimitiveType dwpt
-                ? dwConfig.GetPrimitiveTypeName(dwpt.BasicValueType) : "int";
+            var selT = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, dwConfig);
             context.WriteLine(
                 $"CPUVectorIntrinsics.Select<{selT}>(" +
                 $"{phiVar}, {am}, {newVal}, {phiVar});");
@@ -1848,7 +2388,7 @@ sealed class CPUMethodEmitter(
                     var caseBlocks = new HashSet<BasicBlock>();
                     CollectDirectBlocks(body, caseBlocks);
                     EmitScalarPhiAssignments(
-                        switchStmt.MergeBlock, caseBlocks, analysis);
+                        switchStmt.MergeBlock, caseBlocks, analysis, expressionEmitter);
                 }
                 context.WriteLine("break;");
                 context.CloseScope();
@@ -1865,7 +2405,7 @@ sealed class CPUMethodEmitter(
                     var defaultBlocks = new HashSet<BasicBlock>();
                     CollectDirectBlocks(switchStmt.DefaultCase, defaultBlocks);
                     EmitScalarPhiAssignments(
-                        switchStmt.MergeBlock, defaultBlocks, analysis);
+                        switchStmt.MergeBlock, defaultBlocks, analysis, expressionEmitter);
                 }
                 context.WriteLine("break;");
                 context.CloseScope();
@@ -1874,8 +2414,7 @@ sealed class CPUMethodEmitter(
             return;
         }
         var swConfig = (CPULanguageConfiguration)context.LanguageConfig;
-        var condType = switchStmt.Condition.Type is PrimitiveType cpt
-            ? swConfig.GetPrimitiveTypeName(cpt.BasicValueType) : "int";
+        var condType = VectorizationAnalysis.GetVectorElemTypeName(switchStmt.Condition.Type, swConfig);
 
         // Save current mask
         context.WriteLine(
@@ -1998,8 +2537,28 @@ sealed class CPUMethodEmitter(
         VectorizationAnalysis analysis,
         CPULanguageConfiguration config,
         ExpressionEmitter exprEmitter,
+        CPUExpressionEmitter cpuExprEmitter,
         string activeMask)
     {
+        // Resolves a phi operand to a name usable in generated code.
+        // Non-scalar values without a materialized variable cannot be
+        // inlined as scalar expressions — emit the operation into a
+        // temporary buffer and use its name.
+        string ResolvePhiOperand(Value v)
+        {
+            if (context.NeedsVariable(v) || v is PhiValue)
+                return context.GetValueName(v);
+            if (v is PrimitiveValue || analysis.IsScalar(v)
+                || v is not Value<Method> methodV)
+                return exprEmitter.EmitExpression(v);
+            var tmpName = $"_phiarg_{v.Id}";
+            var tmpElem = VectorizationAnalysis.GetVectorElemTypeName(v.Type, config);
+            context.WriteLine($"var {tmpName} = new {tmpElem}[SIMDWidth];");
+            context.SetValueName(v, tmpName);
+            EmitValue(methodV, analysis, cpuExprEmitter);
+            return tmpName;
+        }
+
         foreach (var (phi, _, backEdge) in loopPhis)
         {
             var phiVar = context.GetValueName(phi);
@@ -2021,9 +2580,7 @@ sealed class CPUMethodEmitter(
                 {
                     int otherIdx = 1 - selfIdx;
                     var otherArg = innerPhi.Arguments[otherIdx];
-                    var otherVal = context.NeedsVariable(otherArg)
-                        ? context.GetValueName(otherArg)
-                        : exprEmitter.EmitExpression(otherArg);
+                    var otherVal = ResolvePhiOperand(otherArg);
 
                     // Find the condition: the inner phi's source blocks
                     // correspond to the if/else branches. The source block
@@ -2086,12 +2643,8 @@ sealed class CPUMethodEmitter(
                     // with the phi's own variable, not its arguments.
                     if (isLoopExit)
                     {
-                        var innerPhiVar = context.NeedsVariable(backEdge)
-                            ? context.GetValueName(backEdge)
-                            : exprEmitter.EmitExpression(backEdge);
-                        var elemType2 = phi.Type is PrimitiveType pt2
-                            ? config.GetPrimitiveTypeName(pt2.BasicValueType)
-                            : "int";
+                        var innerPhiVar = ResolvePhiOperand(backEdge);
+                        var elemType2 = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, config);
                         context.WriteLine(
                             $"CPUVectorIntrinsics.Select<{elemType2}>(" +
                             $"{phiVar}, {activeMask}, " +
@@ -2101,9 +2654,7 @@ sealed class CPUMethodEmitter(
 
                     if (condName != null)
                     {
-                        var elemType = phi.Type is PrimitiveType pt
-                            ? config.GetPrimitiveTypeName(pt.BasicValueType)
-                            : "int";
+                        var elemType = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, config);
 
                         // Broadcast scalar values if needed
                         if (analysis.IsScalar(otherArg))
@@ -2131,17 +2682,12 @@ sealed class CPUMethodEmitter(
             // into a vectorized Select using the Predicate's operands.
             if (backEdge is Predicate pred && !analysis.IsScalar(phi))
             {
-                var elemType = phi.Type is PrimitiveType pt
-                    ? config.GetPrimitiveTypeName(pt.BasicValueType) : "int";
+                var elemType = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, config);
 
                 // Resolve each operand: use pool name if vectorized,
                 // broadcast if scalar, or inline expression.
-                string ResolveForSelect(Value val)
-                {
-                    if (context.NeedsVariable(val))
-                        return context.GetValueName(val);
-                    return exprEmitter.EmitExpression(val);
-                }
+                string ResolveForSelect(Value val) =>
+                    ResolvePhiOperand(val);
 
                 var cond = ResolveForSelect(pred.Condition);
                 var trueVal = ResolveForSelect(pred.TrueValue);
@@ -2187,26 +2733,60 @@ sealed class CPUMethodEmitter(
             }
             else if (analysis.IsScalar(phi))
             {
-                // Scalar phi: simple assignment
-                var newVal = (analysis.IsScalar(backEdge)
-                    || !context.NeedsVariable(backEdge))
+                // Scalar phi: simple assignment. A non-scalar back-edge
+                // resolves to a vector buffer — take lane 0.
+                var newVal = analysis.IsScalar(backEdge)
+                    || backEdge is PrimitiveValue
                     ? exprEmitter.EmitExpression(backEdge)
-                    : context.GetValueName(backEdge);
+                    : ResolvePhiOperand(backEdge) + "[0]";
                 context.WriteLine($"{phiVar} = {newVal};");
             }
             else
             {
                 // Vectorized phi with non-Predicate back-edge
-                var newVal = context.NeedsVariable(backEdge)
-                    ? context.GetValueName(backEdge)
-                    : exprEmitter.EmitExpression(backEdge);
-                var selType = phi.Type is PrimitiveType spt
-                    ? config.GetPrimitiveTypeName(spt.BasicValueType) : "int";
+                var newVal = ResolvePhiOperand(backEdge);
+                var selType = VectorizationAnalysis.GetVectorElemTypeName(phi.Type, config);
                 context.WriteLine(
                     $"CPUVectorIntrinsics.Select<{selType}>(" +
                     $"{phiVar}, {activeMask}, {newVal}, {phiVar});");
             }
         }
+    }
+
+    /// <summary>
+    /// Captures the current value of every non-scalar loop-breaker
+    /// condition into a saved mask and returns a map from condition value
+    /// to saved-mask name. The epilogue's header re-emission overwrites
+    /// the breaker condition buffers with next-iteration values, but the
+    /// break-exclusion must test the conditions the body actually saw.
+    /// </summary>
+    private Dictionary<Value, string> EmitSaveBreakConditions(
+        Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
+        BasicBlock headerBlock,
+        VectorizationAnalysis analysis,
+        int maskId)
+    {
+        var saved = new Dictionary<Value, string>();
+        int k = 0;
+        foreach (var breaker in loop.Breakers)
+        {
+            if (breaker == headerBlock)
+                continue;
+            if (breaker.TerminationKind != BlockTerminationKind.Conditional)
+                continue;
+            var termCond = breaker.TerminationValue;
+            if (termCond is null || analysis.IsScalar(termCond))
+                continue;
+            if (!context.NeedsVariable(termCond))
+                continue;
+
+            var name = $"savedBreakCond_{maskId}_{k++}";
+            context.WriteLine(
+                $"var {name} = CPUVectorIntrinsics.CopyMask(" +
+                $"{context.GetValueName(termCond)});");
+            saved[termCond] = name;
+        }
+        return saved;
     }
 
     /// <summary>
@@ -2220,7 +2800,8 @@ sealed class CPUMethodEmitter(
         Loops<ReversePostOrder<BasicBlock>, Forwards>.Node loop,
         BasicBlock headerBlock,
         VectorizationAnalysis analysis,
-        string activeMask)
+        string activeMask,
+        Dictionary<Value, string>? savedConditions = null)
     {
         foreach (var breaker in loop.Breakers)
         {
@@ -2238,7 +2819,11 @@ sealed class CPUMethodEmitter(
             var succs = breaker.Successors;
             bool trueIsBreak = succs.Length >= 2
                 && !loop.AllMembers.Contains(succs[0]);
-            var breakCond = context.GetValueName(termCond);
+            var breakCond =
+                savedConditions != null &&
+                savedConditions.TryGetValue(termCond, out var savedName)
+                    ? savedName
+                    : context.GetValueName(termCond);
             if (trueIsBreak)
                 context.WriteLine(
                     $"CPUVectorIntrinsics.AndNotMask(" +
@@ -2253,7 +2838,8 @@ sealed class CPUMethodEmitter(
     private void EmitScalarPhiAssignments(
         BasicBlock mergeBlock,
         HashSet<BasicBlock> branchBlocks,
-        VectorizationAnalysis analysis)
+        VectorizationAnalysis analysis,
+        CPUExpressionEmitter expressionEmitter)
     {
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var typeEmitter = new TypeEmitter(context);
@@ -2271,6 +2857,21 @@ sealed class CPUMethodEmitter(
 
                 var phiVar = context.GetValueName(phi);
                 var arg = phi.Arguments[i];
+
+                // A non-scalar argument without a materialized variable
+                // cannot be inlined as a scalar expression — emit the
+                // operation directly into the phi's storage.
+                if (arg is not PrimitiveValue and not PhiValue and not Parameter
+                    && arg is Value<Method> methodArg
+                    && !context.NeedsVariable(arg)
+                    && !analysis.IsScalar(arg)
+                    && !analysis.IsScalar(phi))
+                {
+                    context.SetValueName(arg, phiVar);
+                    EmitValue(methodArg, analysis, expressionEmitter);
+                    _handledMergePhis.Add(phi);
+                    continue;
+                }
 
                 string source;
                 if (arg is PrimitiveValue || !context.NeedsVariable(arg))
@@ -2280,16 +2881,17 @@ sealed class CPUMethodEmitter(
 
                 if (!analysis.IsScalar(phi) && analysis.IsScalar(arg))
                 {
-                    var elemType = phi.Type is PrimitiveType pt
-                        ? config.GetPrimitiveTypeName(pt.BasicValueType)
-                        : "int";
+                    var elemType = VectorizationAnalysis.GetVectorElemTypeName(
+                        phi.Type, config);
                     context.WriteLine(
                         $"CPUVectorIntrinsics.Broadcast<{elemType}>(" +
                         $"{phiVar}, {source});");
                 }
                 else
                 {
-                    context.WriteLine($"{phiVar} = {source};");
+                    EmitPhiArgAssignment(
+                        phiVar, analysis.IsScalar(phi), arg, analysis,
+                        exprEmitter, expressionEmitter);
                 }
 
                 _handledMergePhis.Add(phi);
@@ -2298,20 +2900,56 @@ sealed class CPUMethodEmitter(
     }
 
     /// <summary>
+    /// Returns true if any merge-block phi has an argument sourced from
+    /// <paramref name="condBlock"/> (a direct condition-block-to-merge edge).
+    /// </summary>
+    private static bool HasMergePhiSourceFrom(
+        BasicBlock mergeBlock, BasicBlock condBlock)
+    {
+        foreach (var value in mergeBlock.Values)
+        {
+            if (value is not PhiValue phi)
+                continue;
+            for (int i = 0; i < phi.NumArguments; i++)
+            {
+                if (phi.Sources[i] == condBlock)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// At the end of a branch, emits masked Select assignments for every phi in
     /// <paramref name="mergeBlock"/> whose corresponding predecessor block is
-    /// contained in <paramref name="branchBlocks"/>. This ensures each lane
-    /// receives the value from whichever branch it actually took.
+    /// contained in <paramref name="branchBlocks"/> — or which is the
+    /// condition block itself when this side's edge goes straight to merge.
+    /// This ensures each lane receives the value from whichever branch it
+    /// actually took. Arguments already emitted by a nested branch (tracked
+    /// in <see cref="_handledPhiArgs"/>) are skipped so an outer mask does
+    /// not clobber a finer-grained merge.
     /// </summary>
     private void EmitPhiSelectsForBranch(
         BasicBlock mergeBlock,
         HashSet<BasicBlock> branchBlocks,
+        BasicBlock condBlock,
+        bool isTrueBranch,
         string activeMask,
         VectorizationAnalysis analysis)
     {
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var typeEmitter = new TypeEmitter(context);
         var exprEmitter = new ExpressionEmitter(context, typeEmitter);
+
+        // For a direct condition-block-to-merge edge (empty branch), the
+        // condition block itself is the phi source. Successors[0] is the
+        // true-side target, Successors[1] the false-side target.
+        var edgeSuccessor = isTrueBranch
+            ? (condBlock.Successors.Length > 0
+                ? condBlock.Successors[0] : null)
+            : (condBlock.Successors.Length > 1
+                ? condBlock.Successors[1] : null);
+        bool condIsSource = edgeSuccessor == mergeBlock;
 
         foreach (var value in mergeBlock.Values)
         {
@@ -2320,11 +2958,37 @@ sealed class CPUMethodEmitter(
 
             for (int i = 0; i < phi.NumArguments; i++)
             {
-                if (!branchBlocks.Contains(phi.Sources[i]))
+                var source = phi.Sources[i];
+                bool fromBranch = branchBlocks.Contains(source);
+                bool fromCondEdge = condIsSource && source == condBlock;
+                if (!fromBranch && !fromCondEdge)
+                    continue;
+
+                // A phi argument already merged under a finer mask by a
+                // nested branch must not be re-selected under this
+                // (broader) branch mask.
+                if (!_handledPhiArgs.Add((phi, i)))
                     continue;
 
                 var phiVar = context.GetValueName(phi);
                 var arg = phi.Arguments[i];
+
+                // A scalar (uniform) phi — e.g. over view structs — has
+                // scalar storage, so a per-lane Select cannot apply. All
+                // lanes agree on the value; assign it when any lane took
+                // this edge.
+                if (analysis.IsScalar(phi))
+                {
+                    var scalarIncoming =
+                        arg is PrimitiveValue || !context.NeedsVariable(arg)
+                            ? exprEmitter.EmitExpression(arg)
+                            : context.GetValueName(arg);
+                    context.WriteLine(
+                        $"if (CPUVectorIntrinsics.Any({activeMask})) " +
+                        $"{phiVar} = {scalarIncoming};");
+                    _handledMergePhis.Add(phi);
+                    continue;
+                }
 
                 // Scalar incoming values (constants, parameters) need to
                 // be broadcast before Select can use them.
@@ -2335,9 +2999,9 @@ sealed class CPUMethodEmitter(
                 if (analysis.IsScalar(arg))
                 {
                     var scalarExpr = exprEmitter.EmitExpression(arg);
-                    var elemType = phi.Type is PrimitiveType pt
-                        ? config.GetPrimitiveTypeName(pt.BasicValueType)
-                        : "int";
+                    var elemType =
+                        VectorizationAnalysis.GetVectorElemTypeName(
+                            phi.Type, config);
                     var bcastName = $"_phi_bcast_{phi.Id}_{i}";
                     context.WriteLine(
                         $"var {bcastName} = new {elemType}[SIMDWidth];");
@@ -2351,9 +3015,9 @@ sealed class CPUMethodEmitter(
                     incoming = context.GetValueName(arg);
                 }
 
-                var elemT = phi.Type is PrimitiveType pt2
-                    ? config.GetPrimitiveTypeName(pt2.BasicValueType)
-                    : "int";
+                var elemT =
+                    VectorizationAnalysis.GetVectorElemTypeName(
+                        phi.Type, config);
                 context.WriteLine(
                     $"CPUVectorIntrinsics.Select<{elemT}>(" +
                     $"{phiVar}, {activeMask}, {incoming}, {phiVar});");
@@ -2424,7 +3088,8 @@ sealed class CPUMethodEmitter(
 
         // Initialize phis with external sources
         foreach (var block in region.Blocks)
-            EmitRegionExternalPhiInitsCPU(block, region);
+            EmitRegionExternalPhiInitsCPU(
+                block, region, analysis, expressionEmitter);
 
         // Per-lane state tensor
         context.WriteLine(
@@ -2648,8 +3313,12 @@ sealed class CPUMethodEmitter(
     /// </summary>
     private void EmitRegionExternalPhiInitsCPU(
         BasicBlock block,
-        UnstructuredRegion region)
+        UnstructuredRegion region,
+        VectorizationAnalysis analysis,
+        CPUExpressionEmitter expressionEmitter)
     {
+        var typeEmitter = new TypeEmitter(context);
+        var exprEmitter = new ExpressionEmitter(context, typeEmitter);
         foreach (var value in block.Values)
         {
             if (value is not PhiValue phi) continue;
@@ -2660,8 +3329,9 @@ sealed class CPUMethodEmitter(
                     continue;
 
                 var phiVar = context.GetValueName(phi);
-                var incoming = context.GetValueName(phi.Arguments[i]);
-                context.WriteLine($"{phiVar} = {incoming};");
+                EmitPhiArgAssignment(
+                    phiVar, analysis.IsScalar(phi), phi.Arguments[i],
+                    analysis, exprEmitter, expressionEmitter);
             }
         }
     }

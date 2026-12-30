@@ -103,10 +103,14 @@ public sealed class CLAccelerator : Accelerator
         NativePtr = contextPtr;
 
         Bind();
-        DefaultStream = CreateStreamInternal(AcceleratorStreamFlags.None);
-
+        // Resolve vendor features and sub-group warp size before creating
+        // the default stream: the stream ctor divides by WarpSize, which
+        // stays 0 on non-NV/AMD devices until sub-group probing runs.
         InitVendorFeatures();
         InitSubGroupSupport(description);
+
+        DefaultStream = CreateStreamInternal(AcceleratorStreamFlags.None);
+        OnAcceleratorCreated();
     }
 
     /// <summary>

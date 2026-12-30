@@ -105,11 +105,22 @@ abstract class LanguageConfiguration
     public virtual IEnumerable<string> GetPragmas() => [];
 
     /// <summary>
+    /// Returns true if struct literals should use C++ aggregate brace-init
+    /// syntax <c>TypeName{ val0, val1 }</c> instead of the C compound-literal
+    /// syntax <c>(TypeName){ val0, val1 }</c>. nvcc's EDG frontend does not
+    /// support compound literals in device code; clang-based frontends
+    /// (Metal, OpenCL) accept them.
+    /// </summary>
+    public virtual bool UsesCxxBraceStructLiterals => false;
+
+    /// <summary>
     /// Formats a null literal for a given type name.
     /// Default: C-style <c>TypeNULL</c>. CPU override: <c>default</c>.
     /// </summary>
     public virtual string FormatNullLiteral(string typeName) =>
-        $"(({typeName}){{}})";  // Zero-initialized struct/value
+        UsesCxxBraceStructLiterals
+            ? $"({typeName}{{}})"
+            : $"(({typeName}){{}})";  // Zero-initialized struct/value
 
     /// <summary>
     /// Returns the field name used to access a view's length.
@@ -131,10 +142,40 @@ abstract class LanguageConfiguration
 
     /// <summary>
     /// Formats a default-initialized value for the given type name.
-    /// C/C++/Metal: <c>(TypeName){}</c>, C#: <c>default(TypeName)</c>.
+    /// C/C++/Metal: <c>(TypeName){}</c> or <c>TypeName{}</c>, C#: <c>default(TypeName)</c>.
     /// </summary>
     public virtual string FormatDefaultValue(string typeName) =>
-        $"(({typeName}){{}})";
+        UsesCxxBraceStructLiterals
+            ? $"{typeName}{{}}"
+            : $"(({typeName}){{}})";
+
+    /// <summary>
+    /// Formats a float constant, handling NaN and infinity special cases.
+    /// Default: C-style <c>NAN</c>/<c>INFINITY</c> literals.
+    /// </summary>
+    public virtual string FormatFloatConstant(float value)
+    {
+        if (float.IsNaN(value)) return "NAN";
+        if (float.IsPositiveInfinity(value)) return "INFINITY";
+        if (float.IsNegativeInfinity(value)) return "-INFINITY";
+        var s = value.ToString("G9", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s + "f";
+    }
+
+    /// <summary>
+    /// Formats a double constant, handling NaN and infinity special cases.
+    /// Default: C-style <c>NAN</c>/<c>INFINITY</c> literals.
+    /// </summary>
+    public virtual string FormatDoubleConstant(double value)
+    {
+        if (double.IsNaN(value)) return "NAN";
+        if (double.IsPositiveInfinity(value)) return "INFINITY";
+        if (double.IsNegativeInfinity(value)) return "-INFINITY";
+        var s = value.ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+        if (!s.Contains('.') && !s.Contains('E') && !s.Contains('e')) s += ".0";
+        return s;
+    }
 
     /// <summary>
     /// Returns true if a global variable with the given address space can be
@@ -234,6 +275,31 @@ abstract class LanguageConfiguration
         null;
 
     /// <summary>
+    /// Whether kernel entry points need a trailing extent parameter plus an
+    /// in-body bounds check. GPU launches round the grid up to whole blocks
+    /// (<c>ceil(extent / groupSize) * groupSize</c> threads), so threads past
+    /// the user extent must exit early — generated kernels otherwise read and
+    /// write past the end of their views.
+    /// </summary>
+    /// <remarks>
+    /// When true, the entry-point signature gains a trailing
+    /// <c>param_extent</c> argument (typed per
+    /// <see cref="BoundsCheckParameterTypeName"/>) and scalar-1D index bodies
+    /// get a <c>if (index &gt;= extent) return;</c> guard right after the
+    /// index computation. The launcher marshals <c>userExtent</c> into the
+    /// slot.
+    /// </remarks>
+    public virtual bool RequiresBoundsCheckParameter => false;
+
+    /// <summary>
+    /// The target-language type name of the <c>param_extent</c> argument —
+    /// a signed 64-bit integer. CUDA needs <c>long long</c> (host <c>long</c>
+    /// is 32-bit under the Windows LLP64 model); OpenCL C uses <c>long</c>
+    /// (always 64-bit).
+    /// </summary>
+    public virtual string BoundsCheckParameterTypeName => "long long";
+
+    /// <summary>
     /// Returns true if struct literals should use C-style compound literal syntax:
     /// <c>(TypeName){ val0, val1, val2 }</c> instead of C# object initializer
     /// syntax: <c>new TypeName { Field0 = val0, ... }</c>.
@@ -248,6 +314,23 @@ abstract class LanguageConfiguration
     /// with attribute qualifiers rather than accessed as pre-declared globals.
     /// </summary>
     public virtual IEnumerable<string> GetKernelBuiltInParameters() => [];
+
+    /// <summary>
+    /// Returns an extra kernel parameter declaration that carries the logical
+    /// launch extent, emitted after all regular parameters (and before
+    /// <see cref="GetKernelBuiltInParameters"/>). Used by Metal, where
+    /// <c>dispatchThreads:</c> silently drops a non-uniform tail threadgroup:
+    /// kernels instead receive a ceil-groups dispatch and must bounds-guard
+    /// the padded tail threads against this extent. The launcher emits a
+    /// matching argument at <paramref name="bufferIndex"/> whenever this
+    /// returns non-null.
+    /// </summary>
+    /// <param name="bufferIndex">The next free kernel argument/buffer slot.</param>
+    /// <param name="indexType">The IR type of the kernel's index parameter.</param>
+    /// <returns>The parameter declaration, or null when no guard is needed.</returns>
+    public virtual string? EmitKernelExtentParam(
+        int bufferIndex, TypeValue indexType) =>
+        null;
 }
 
 /// <summary>

@@ -58,6 +58,11 @@ sealed class MainKernelProvider : ICompiledKernelProvider
     /// When <see langword="true"/>, all unique kernels are compiled concurrently.
     /// </param>
     /// <param name="dump">IR dump settings; pass <see langword="default"/> to skip.</param>
+    /// <param name="kernelFilter">
+    /// Optional predicate over kernel names — non-matching kernels emit their
+    /// throwing stub instead of a real compiled kernel, so iterating on a
+    /// few kernels does not pay for a full AOT pass.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A provider with real compiled kernel sources.</returns>
     internal static async Task<MainKernelProvider> CreateAsync(
@@ -68,6 +73,7 @@ sealed class MainKernelProvider : ICompiledKernelProvider
         ICompilerManager? compilerManager = null,
         bool parallel = false,
         IRDumpSettings dump = default,
+        Func<string, bool>? kernelFilter = null,
         CancellationToken ct = default)
     {
         // Phase 1: Rewrite with stubs so the compilation is valid
@@ -98,6 +104,15 @@ sealed class MainKernelProvider : ICompiledKernelProvider
 
         foreach (var kernel in analysis.UniqueKernels)
         {
+            if (kernelFilter is not null && !kernelFilter(kernel.KernelName))
+            {
+                // Not selected for compilation — emit the throwing stub so
+                // rewritten launch sites still compile and register.
+                compiledSources[kernel.KernelName] =
+                    stubProvider.GetCompiledKernelSource(kernel);
+                continue;
+            }
+
             if (kernel.KernelMethod is null)
             {
                 // Inline kernels can't be resolved via reflection — use stubs

@@ -144,13 +144,21 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
     #region Atomic Operations
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Int64 rides on <c>atomic_ulong</c> (Metal has no signed 64-bit
+    /// fetch_add); the value needs an explicit unsigned cast — both
+    /// template parameters deduce <c>T</c>, so a plain long fails overload
+    /// resolution.
+    /// </remarks>
     public override string EmitAtomicAdd(
         string ptr,
         string value,
         ArithmeticBasicValueType type,
         MemoryAddressSpace addressSpace) =>
         "atomic_fetch_add_explicit(" +
-        $"{AtomicCast(addressSpace, type)}{ptr}, {value}, memory_order_relaxed)";
+        $"{AtomicCast(addressSpace, type)}{ptr}, " +
+        $"{(type == ArithmeticBasicValueType.Int64 ? $"(unsigned long)({value})" : value)}, " +
+        "memory_order_relaxed)";
 
     /// <inheritdoc/>
     public override string EmitAtomicExchange(
@@ -162,15 +170,23 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
         $"{AtomicCast(addressSpace, type)}{ptr}, {value}, memory_order_relaxed)";
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Metal's <c>atomic_compare_exchange_weak_explicit</c> returns
+    /// <c>bool</c> and reports the pre-CAS value by overwriting
+    /// <c>*expected</c>, while the IR's <see cref="AtomicCAS"/> yields the
+    /// old value. The <c>ilgpu_atomic_cas</c> preamble helpers (see
+    /// <see cref="MetalLanguageConfiguration.GetHeaderIncludes"/>) adapt
+    /// that calling convention and keep <paramref name="compare"/> usable
+    /// as an arbitrary expression.
+    /// </remarks>
     public override string EmitAtomicCAS(
         string ptr,
         string compare,
         string value,
         ArithmeticBasicValueType type,
         MemoryAddressSpace addressSpace) =>
-        "atomic_compare_exchange_weak_explicit(" +
-        $"{AtomicCast(addressSpace, type)}{ptr}, &{compare}, {value}, " +
-        "memory_order_relaxed, memory_order_relaxed)";
+        "ilgpu_atomic_cas(" +
+        $"{AtomicCast(addressSpace, type)}{ptr}, {compare}, {value})";
 
     /// <inheritdoc/>
     public override string EmitAtomicMin(
@@ -244,9 +260,16 @@ sealed class MetalIntrinsicEmitter : IntrinsicEmitter
         type switch
         {
             ArithmeticBasicValueType.Int32 => "atomic_int",
-            ArithmeticBasicValueType.Int64 => "atomic_long",
+            // Metal offers no signed 64-bit atomic_fetch_add — only
+            // atomic_ulong. Signed values convert implicitly in both
+            // directions (add is sign-agnostic; CAS compares bit patterns).
+            ArithmeticBasicValueType.Int64 => "atomic_ulong",
             ArithmeticBasicValueType.Int8 => "atomic_char",
             ArithmeticBasicValueType.Int16 => "atomic_short",
+            // Metal 2.0+: device-space atomic_float supports fetch_add,
+            // fetch_min/max, exchange and CAS. Not available in
+            // threadgroup space — device-only in practice.
+            ArithmeticBasicValueType.Float32 => "atomic_float",
             _ => throw new NotSupportedException(
                 $"Atomic operations not supported for type {type}")
         };

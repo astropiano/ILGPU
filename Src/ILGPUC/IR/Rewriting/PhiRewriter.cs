@@ -42,6 +42,17 @@ interface IMethodPhiRewriter : IRewriter
     /// Called after a phi's arguments are resolved and sealed.
     /// </summary>
     void EndPhiWiring();
+
+    /// <summary>
+    /// Reconciles a resolved phi argument to the placeholder's declared type
+    /// (e.g., when a converter specialized the argument's type) so the
+    /// placeholder can be wired with a matching argument. Returns the
+    /// reconciled value, or null when no reconciliation applies.
+    /// </summary>
+    /// <param name="placeholder">The phi being wired.</param>
+    /// <param name="argument">The resolved argument value.</param>
+    /// <returns>The reconciled argument (if any).</returns>
+    Value? ReconcilePhiArgument(PhiValue placeholder, Value argument);
 }
 
 /// <summary>
@@ -72,7 +83,11 @@ struct PhiRewriter(int capacity)
 
         foreach (BasicBlockValue value in basicBlock)
         {
+            // Phis with no sources are dead input (e.g. orphaned
+            // placeholders leaking in from an earlier transform) — a phi
+            // without in-edges has no defined value, so don't re-create it.
             if (value is not PhiValue phiValue ||
+                phiValue.Sources.Count == 0 ||
                 rewriter.IsReplacedOrRemoved(value))
             {
                 continue;
@@ -100,13 +115,9 @@ struct PhiRewriter(int capacity)
         foreach (var (phiValue, phiBuilder) in _phiValues)
         {
             // Check if the old phi was superseded by a later transformation
-            // (e.g., IfConversion.ConvertPhi replaces phi -> predicate after
+            // (e.g., IfConversion.ConvertPhi replaces phi -> predicate, or a
+            // block-value converter registers a specialized phi after
             // ProcessBlock already registered phi -> phiBuilder.PhiValue).
-            // In that case the phi placeholder is orphaned: we must NOT add
-            // source blocks (which may be unreachable and therefore unsealed),
-            // and we must forward any references that already point to the
-            // placeholder (e.g., a TerminationValue set during init) to the
-            // real replacement so that FinishRewrite resolves them correctly.
             bool isReplaced = rewriter.TryGetReplaced(
                 phiValue,
                 out var actualReplacement);
@@ -114,9 +125,13 @@ struct PhiRewriter(int capacity)
                 && actualReplacement is not null
                 && actualReplacement != phiBuilder.PhiValue)
             {
-                rewriter.Map(phiBuilder.PhiValue, actualReplacement);
-                phiBuilder.Seal();
-                continue;
+                // Operands rewritten before the supersede may already have
+                // captured the placeholder — sealed operand lists cannot be
+                // retargeted. Sealing it empty would leave those references
+                // pointing at a phi that is not a block member (undeclared
+                // temporaries in emitted code). Wire it with the resolved
+                // arguments instead so it remains a valid member; the
+                // replacement phi is emitted on its own as well.
             }
 
             // Remap targets — set demand context to the phi's block
@@ -127,10 +142,31 @@ struct PhiRewriter(int capacity)
                 var source = rewriter.Rewrite(phiValue.Sources[i]);
                 var value = rewriter.Rewrite(phiValue.Arguments[i]);
 
+                // Skip sources that resolve to blocks that are neither
+                // current-gen nor members of the old method (e.g., blocks
+                // orphaned by an earlier transform): they are not part of
+                // the new CFG, so the edge is dead. Adding one would record
+                // a phi use on a block absent from the dominator tree and
+                // crash CodePlacement.
                 if (source is BasicBlock newSource &&
+                    (newSource.Generation == rewriter.Generation ||
+                        (rewriter is IMethodRewriter methodRewriter &&
+                            newSource.Method == methodRewriter.OldMethod)) &&
                     value is Value newValue)
                 {
-                    phiBuilder.AddArgument(newSource, newValue);
+                    // The resolved argument's type may differ from the
+                    // placeholder's declared type (e.g., a converter
+                    // specialized the argument to a different address space
+                    // than the placeholder was created with) — reconcile it
+                    // before AddArgument's type check.
+                    if (!newValue.Type.Equals(phiBuilder.Type))
+                        newValue = rewriter.ReconcilePhiArgument(
+                            phiBuilder.PhiValue, newValue);
+                    if (newValue is not null &&
+                        newValue.Type.Equals(phiBuilder.Type))
+                    {
+                        phiBuilder.AddArgument(newSource, newValue);
+                    }
                 }
             }
             rewriter.EndPhiWiring();

@@ -188,6 +188,13 @@ public static unsafe partial class MetalAPI
     internal static partial IntPtr ObjcMsgSendBuffer(
         IntPtr receiver, IntPtr selector, ulong arg1, ulong arg2);
 
+    // IntPtr return, void* + ulong + ulong + IntPtr args
+    // (newBufferWithBytesNoCopy:length:options:deallocator:)
+    [LibraryImport(ObjCLib, EntryPoint = "objc_msgSend")]
+    internal static partial IntPtr ObjcMsgSendBufferNoCopy(
+        IntPtr receiver, IntPtr selector, void* arg1, ulong arg2, ulong arg3,
+        IntPtr arg4);
+
     // ulong return, no args (for ulong property getters)
     [LibraryImport(ObjCLib, EntryPoint = "objc_msgSend")]
     internal static partial ulong ObjcMsgSendUlong(
@@ -212,6 +219,12 @@ public static unsafe partial class MetalAPI
     // void return, no args
     [LibraryImport(ObjCLib, EntryPoint = "objc_msgSend")]
     internal static partial void ObjcMsgSendVoid(
+        IntPtr receiver, IntPtr selector);
+
+    // double return, no args (CFTimeInterval properties; plain
+    // objc_msgSend is correct for floating-point returns on arm64)
+    [LibraryImport(ObjCLib, EntryPoint = "objc_msgSend")]
+    internal static partial double ObjcMsgSendDouble(
         IntPtr receiver, IntPtr selector);
 
     // void return, 1 IntPtr arg
@@ -271,6 +284,10 @@ public static unsafe partial class MetalAPI
         SelRegisterName("commit");
     private static readonly IntPtr SelWaitUntilCompleted =
         SelRegisterName("waitUntilCompleted");
+    private static readonly IntPtr SelGPUStartTime =
+        SelRegisterName("GPUStartTime");
+    private static readonly IntPtr SelGPUEndTime =
+        SelRegisterName("GPUEndTime");
     private static readonly IntPtr SelNewLibraryWithSource =
         SelRegisterName("newLibraryWithSource:options:error:");
     private static readonly IntPtr SelNewLibraryWithURL =
@@ -319,6 +336,8 @@ public static unsafe partial class MetalAPI
     // Buffer
     private static readonly IntPtr SelNewBufferWithLength =
         SelRegisterName("newBufferWithLength:options:");
+    private static readonly IntPtr SelNewBufferWithBytesNoCopy =
+        SelRegisterName("newBufferWithBytesNoCopy:length:options:deallocator:");
     private static readonly IntPtr SelContents = SelRegisterName("contents");
 
     // NSString class
@@ -612,6 +631,30 @@ public static unsafe partial class MetalAPI
             device, SelNewBufferWithLength, length, (ulong)options);
 
     /// <summary>
+    /// Wraps existing CPU memory as an MTLBuffer without copying. The pointer
+    /// must be page-aligned and the memory must outlive the buffer.
+    /// </summary>
+    /// <param name="device">The Metal device handle.</param>
+    /// <param name="memory">Page-aligned pointer to the backing memory.</param>
+    /// <param name="length">Buffer length in bytes.</param>
+    /// <param name="options">Resource options (shared or managed only).</param>
+    /// <param name="deallocator">
+    /// Optional Objective-C block invoked on buffer release; IntPtr.Zero to
+    /// manage the backing memory externally.
+    /// </param>
+    /// <returns>Handle to the new MTLBuffer.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static IntPtr NewBufferNoCopy(
+        IntPtr device,
+        void* memory,
+        ulong length,
+        MetalResourceOptions options,
+        IntPtr deallocator) =>
+        ObjcMsgSendBufferNoCopy(
+            device, SelNewBufferWithBytesNoCopy,
+            memory, length, (ulong)options, deallocator);
+
+    /// <summary>
     /// Gets the CPU-accessible pointer to the buffer contents.
     /// </summary>
     /// <param name="buffer">The MTLBuffer handle.</param>
@@ -788,6 +831,15 @@ public static unsafe partial class MetalAPI
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void WaitUntilCompleted(IntPtr commandBuffer) =>
         ObjcMsgSendVoid(commandBuffer, SelWaitUntilCompleted);
+
+    /// <summary>MTLCommandBuffer GPU execution window in seconds
+    /// (GPUEndTime - GPUStartTime); -1 when the buffer has not run.</summary>
+    public static double GpuTimeSeconds(IntPtr commandBuffer)
+    {
+        var end = ObjcMsgSendDouble(commandBuffer, SelGPUEndTime);
+        var start = ObjcMsgSendDouble(commandBuffer, SelGPUStartTime);
+        return end > start ? end - start : -1.0;
+    }
 
     #endregion
 }

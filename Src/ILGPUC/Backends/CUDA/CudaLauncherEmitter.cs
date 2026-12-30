@@ -22,4 +22,6 @@ sealed class CudaLauncherEmitter : FlatStructLauncherEmitter
     protected override string StreamTypeName => "CudaStream";
     protected override string ApiTypeName => "CudaAPI";
     protected override string ExceptionTypeName => "CudaException";
+
+    public override bool RequiresBoundsCheckParameter => true;
 }

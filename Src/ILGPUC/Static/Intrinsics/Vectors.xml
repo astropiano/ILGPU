@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Intrinsics>
+    <!-- Non-generic intrinsics facades: no HW acceleration on device code -->
+    <Type Name="System.Runtime.Intrinsics.Vector64">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsHardwareAccelerated" Target="Vector_IsSupportedPlatform" />
+        </Generators>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector128">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsHardwareAccelerated" Target="Vector_IsSupportedPlatform" />
+        </Generators>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector256">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsHardwareAccelerated" Target="Vector_IsSupportedPlatform" />
+        </Generators>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector512">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsHardwareAccelerated" Target="Vector_IsSupportedPlatform" />
+        </Generators>
+    </Type>
+    <Type Name="System.Numerics.Vector">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsHardwareAccelerated" Target="Vector_IsSupportedPlatform" />
+        </Generators>
+    </Type>
+    <!-- Generic vector instantiations: supported iff the element type is a
+         legal BCL vector element type (folds guards to constants) -->
+    <Type Name="System.Runtime.Intrinsics.Vector64&lt;T&gt;">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsSupported" Target="Vector_IsSupportedElementType" />
+        </Generators>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector128&lt;T&gt;">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsSupported" Target="Vector_IsSupportedElementType" />
+        </Generators>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector256&lt;T&gt;">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsSupported" Target="Vector_IsSupportedElementType" />
+        </Generators>
+    </Type>
+    <Type Name="System.Runtime.Intrinsics.Vector512&lt;T&gt;">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsSupported" Target="Vector_IsSupportedElementType" />
+        </Generators>
+    </Type>
+    <Type Name="System.Numerics.Vector&lt;T&gt;">
+        <Generators Target="Frontend.Intrinsic.Intrinsics">
+            <Generator Name="get_IsSupported" Target="Vector_IsSupportedElementType" />
+        </Generators>
+    </Type>
+</Intrinsics>

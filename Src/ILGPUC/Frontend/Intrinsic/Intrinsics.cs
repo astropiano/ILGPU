@@ -255,6 +255,7 @@ static unsafe partial class Intrinsics
         InitializeRemapping();
         InitializeGeneration();
         InitializeBackendImplementations();
+        InitializeInternalTypeIntrinsics();
     }
 
     /// <summary>

@@ -68,6 +68,19 @@ public class IntrinsicTypeDefinition
     [XmlAttribute]
     public string Frameworks { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Overrides the emitted source-type expression — for types that are
+    /// compile-time inaccessible (e.g. the internal System.ThrowHelper),
+    /// supply a runtime lookup like
+    /// typeof(object).Assembly.GetType("System.ThrowHelper", true)!.
+    /// </summary>
+    [XmlAttribute]
+    public string? TypeExpression { get; set; }
+
+    [XmlIgnore]
+    public string SourceTypeExpression =>
+        TypeExpression ?? $"typeof({ManagedTypeName})";
+
     [XmlElement("Remapping")]
     public IntrinsicRemapping Remapping { get; set; } = new();
 
@@ -110,10 +123,7 @@ public class IntrinsicTypeDefinition
     public bool HasImplementations => Backends.Implementations.Length > 0;
 
     [XmlIgnore]
-    public string FunctionName => Name.Replace(".", "_")
-        .Replace("<", "_Of_")
-        .Replace(",", "_")
-        .Replace(">", "");
+    public string FunctionName => Name.Replace(".", "_").Replace("<T>", "_T");
 
     [XmlIgnore]
     public string CommentName => Name.Replace("<T>", "{T}");

@@ -213,6 +213,14 @@ sealed class LauncherEmissionContext
     public string? KernelIndexTypeName { get; set; }
 
     /// <summary>
+    /// Whether the kernel requires cooperative group execution — one real
+    /// thread per group member, a per-group context carrying shared memory
+    /// and real barriers. Only meaningful together with
+    /// <see cref="KernelIndexTypeName"/> on the CPU backend.
+    /// </summary>
+    public bool CooperativeLaunch { get; set; }
+
+    /// <summary>
     /// Set by <c>CompiledKernelGenerator</c> when the entry point carries a
     /// trailing <c>param_extent</c> argument (scalar-1D index kernels on
     /// backends with <see cref="LauncherEmitter.RequiresBoundsCheckParameter"/>).

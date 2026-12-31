@@ -88,7 +88,9 @@ sealed class CPUCodeGenerator(
             BufferPool: methodEmitter?.BufferPool,
             KernelClassName: className,
             EntryPointParamTypeNames: GetEntryPointParamTypeNames(context),
-            EntryPointIndexTypeName: GetEntryPointIndexTypeName(context));
+            EntryPointIndexTypeName: GetEntryPointIndexTypeName(context),
+            CooperativeLaunch:
+                methodEmitter?.RequiresCooperativeExecution ?? false);
     }
 
     /// <summary>

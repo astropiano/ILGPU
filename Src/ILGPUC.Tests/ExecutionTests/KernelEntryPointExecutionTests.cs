@@ -66,4 +66,17 @@ public abstract class KernelEntryPointExecutionTests : ExecutionTestBase
             ["Kernels.Index1DTailExtentKernel"],
             ["0", "1027"]);
     }
+
+    [SkippableFact]
+    public async Task Index1DParallelExtent_ProducesCorrectOutput()
+    {
+        // The CPU launcher runs lane chunks through Parallel.For once the
+        // chunk count hits 64. Four launches cover deep parallelism, the
+        // exact threshold, the serial fallback just below it, and a
+        // parallel tail chunk — each prints its wrong-element count.
+        await VerifyProgramOutputAsync(
+            "TestPrograms/KernelEntryPoint/Index1DParallelExtent.cs",
+            ["Kernels.Index1DParallelKernel"],
+            ["0", "0", "0", "0"]);
+    }
 }

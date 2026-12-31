@@ -62,12 +62,15 @@ sealed class CPULauncherEmitter : LauncherEmitter
         if (callArgs.Count > 1) // has marshaled params
             ctx.WriteLine("");
 
-        // Pre-allocate pooled buffer object outside the kernel loop
-        if (pool != null)
+        // Cooperative kernels run one real thread per group member so
+        // that shared memory, barriers, and warp primitives have true
+        // cross-thread semantics. Each group gets a fresh GroupContext
+        // carrying its barrier set and shared-memory allocations.
+        if (ctx.CooperativeLaunch && ctx.KernelIndexTypeName is not null)
         {
-            ctx.WriteLine(
-                $"var pool = new {className}.BufferPool(simdWidth);");
-            ctx.WriteLine("");
+            EmitCooperativeLaunch(
+                ctx, className, callArgs, pool is not null);
+            return;
         }
 
         // CPU uses a flat loop over user-specified work items, processing
@@ -87,39 +90,11 @@ sealed class CPULauncherEmitter : LauncherEmitter
         var activeLanesExpr = ctx.KernelIndexTypeName is not null
             ? "1"
             : "(int)Math.Min(simdWidth, userExtent - _i)";
-        ctx.WriteLine(
-            $"for (long _i = 0; _i < userExtent; _i += {stepExpr})");
-        ctx.OpenScope();
-        ctx.WriteLine("int baseIndex = (int)_i;");
-        ctx.WriteLine(
-            $"int activeLanes = {activeLanesExpr};");
 
-        // Clear pooled buffers, re-init lane indices, and set active mask
+        // Append pool or activeLanes to call arguments — both paths bind
+        // the pool to the _plocal name.
         if (pool != null)
-        {
-            ctx.WriteLine("pool.Clear(baseIndex, activeLanes);");
-            ctx.WriteLine("");
-        }
-
-        // Construct a KernelIndex struct from (baseIndex, groupSize) for
-        // grouped launches whose entry point takes a KernelIndex. Fields
-        // are laid out as { long Field0 = GridIndex, int Field1 = GroupIndex }
-        // — matching the frontend's flat struct layout for
-        // ILGPU.KernelIndex.
-        if (ctx.KernelIndexTypeName is not null)
-        {
-            var kidxType = ctx.KernelIndexTypeName;
-            ctx.WriteLine($"var _m_kernelIndex = default({kidxType});");
-            ctx.WriteLine(
-                "_m_kernelIndex.Field0 = (long)(baseIndex / groupSize);");
-            ctx.WriteLine(
-                "_m_kernelIndex.Field1 = baseIndex % groupSize;");
-            ctx.WriteLine("");
-        }
-
-        // Append pool or activeLanes to call arguments
-        if (pool != null)
-            callArgs.Add("pool");
+            callArgs.Add("_plocal");
         else
             callArgs.Add("activeLanes");
 
@@ -131,12 +106,155 @@ sealed class CPULauncherEmitter : LauncherEmitter
             callArgs.Add("_dimY");
         }
         if (ctx.IndexDimensions >= 3)
+        {
             callArgs.Add("_dimZ");
+        }
+        var call =
+            $"{className}.KernelEntryPoint({string.Join(", ", callArgs)});";
 
+        // Chunks are independent by construction (each lane maps to a
+        // disjoint work item; non-cooperative kernels have no cross-lane
+        // state), so large launches run chunks in parallel. Each worker
+        // thread gets its own BufferPool via Parallel.For thread-locals.
+        // Below the threshold Parallel.For's ~10-20us setup is not
+        // amortized — keep the serial loop for small launches.
+        var poolCtor = pool is not null
+            ? $"new {className}.BufferPool(simdWidth)"
+            : "(object?)null";
+        // Chunk count must be ceil(userExtent/step) — a floored count
+        // silently drops the partial tail chunk.
         ctx.WriteLine(
-            $"{className}.KernelEntryPoint({string.Join(", ", callArgs)});");
+            $"long _chunks = (userExtent + {stepExpr} - 1) / {stepExpr};");
+        ctx.WriteLine("if (_chunks >= 64)");
+        ctx.OpenScope();
+        ctx.WriteLine(
+            "System.Threading.Tasks.Parallel.For(0L, _chunks,");
+        ctx.WriteLine($"    () => {poolCtor},");
+        ctx.WriteLine("    (_c, _s, _tpool) =>");
+        ctx.OpenScope();
+        ctx.WriteLine($"long _i = _c * {stepExpr};");
+        ctx.WriteLine("int baseIndex = (int)_i;");
+        ctx.WriteLine($"int activeLanes = {activeLanesExpr};");
+        if (pool != null)
+        {
+            ctx.WriteLine(
+                $"var _plocal = ({className}.BufferPool)_tpool!;");
+            ctx.WriteLine("_plocal.Clear(baseIndex, activeLanes);");
+        }
+        if (ctx.KernelIndexTypeName is not null)
+            EmitKernelIndexInit(ctx);
+        ctx.WriteLine(call);
+        ctx.WriteLine("return _tpool;");
+        ctx.CloseScope();
+        ctx.WriteLine("    , _ => { });");
+        ctx.CloseScope(); // parallel branch
+        ctx.WriteLine("else");
+        ctx.OpenScope();
+
+        // Serial fallback: one pooled buffer object, flat loop.
+        if (pool != null)
+            ctx.WriteLine(
+                $"var _plocal = new {className}.BufferPool(simdWidth);");
+        ctx.WriteLine(
+            $"for (long _i = 0; _i < userExtent; _i += {stepExpr})");
+        ctx.OpenScope();
+        ctx.WriteLine("int baseIndex = (int)_i;");
+        ctx.WriteLine(
+            $"int activeLanes = {activeLanesExpr};");
+
+        // Clear pooled buffers, re-init lane indices, and set active mask
+        if (pool != null)
+        {
+            ctx.WriteLine("_plocal.Clear(baseIndex, activeLanes);");
+            ctx.WriteLine("");
+        }
+
+        // Construct a KernelIndex struct from (baseIndex, groupSize) for
+        // grouped launches whose entry point takes a KernelIndex. Fields
+        // are laid out as { long Field0 = GridIndex, int Field1 = GroupIndex }
+        // — matching the frontend's flat struct layout for
+        // ILGPU.KernelIndex.
+        if (ctx.KernelIndexTypeName is not null)
+            EmitKernelIndexInit(ctx);
+
+        ctx.WriteLine(call);
 
         ctx.CloseScope(); // flat loop
+        ctx.CloseScope(); // else branch
+    }
+
+    /// <summary>
+    /// Emits the KernelIndex struct initialization for grouped launches:
+    /// { long Field0 = GridIndex, int Field1 = GroupIndex }, matching the
+    /// frontend's flat struct layout for <c>ILGPU.KernelIndex</c>.
+    /// </summary>
+    private static void EmitKernelIndexInit(LauncherEmissionContext ctx)
+    {
+        var kidxType = ctx.KernelIndexTypeName!;
+        ctx.WriteLine($"var _m_kernelIndex = default({kidxType});");
+        ctx.WriteLine(
+            "_m_kernelIndex.Field0 = (long)(baseIndex / groupSize);");
+        ctx.WriteLine(
+            "_m_kernelIndex.Field1 = baseIndex % groupSize;");
+    }
+
+    /// <summary>
+    /// Emits the cooperative grouped launch: for each grid index, a fresh
+    /// <c>GroupContext</c> is created and <c>groupSize</c> dedicated
+    /// threads execute the entry point with real barrier, shared-memory,
+    /// and warp-primitive semantics.
+    /// </summary>
+    private static void EmitCooperativeLaunch(
+        LauncherEmissionContext ctx,
+        string? className,
+        List<string> callArgs,
+        bool pooled)
+    {
+        var kidxType = ctx.KernelIndexTypeName!;
+
+        // Order matters for the helper's own temps — keep the entry
+        // point invocation arguments contiguous.
+        callArgs.Add("_ctx");
+        callArgs.Add(pooled ? "pool" : "1");
+
+        // Groups are fully independent (own GroupContext, shared memory,
+        // barrier set), but each group already spawns groupSize real
+        // threads. Parallelizing groups oversubscribes badly (e.g.
+        // 8 cores × 256-thread groups), so groups run serially —
+        // thread spawn/join per group is the cost, not the group loop.
+        ctx.WriteLine(
+            "for (long _g = 0; _g < gridSize; _g++)");
+        ctx.OpenScope();
+        ctx.WriteLine(
+            $"using var _ctx = new {className}.GroupContext(" +
+            "groupSize, simdWidth);");
+        ctx.WriteLine(
+            "var _threads = new System.Threading.Thread[groupSize];");
+        ctx.WriteLine("for (int _t = 0; _t < groupSize; _t++)");
+        ctx.OpenScope();
+        ctx.WriteLine("int _tid = _t;");
+        ctx.WriteLine("long _grid = _g;");
+        ctx.WriteLine(
+            "_threads[_t] = new System.Threading.Thread(() =>");
+        ctx.OpenScope();
+        if (pooled)
+        {
+            ctx.WriteLine(
+                $"var pool = new {className}.BufferPool(simdWidth);");
+            ctx.WriteLine("pool.Clear(_tid, 1);");
+        }
+        ctx.WriteLine($"var _m_kernelIndex = default({kidxType});");
+        ctx.WriteLine("_m_kernelIndex.Field0 = _grid;");
+        ctx.WriteLine("_m_kernelIndex.Field1 = _tid;");
+        ctx.WriteLine(
+            $"{className}.KernelEntryPoint({string.Join(", ", callArgs)});");
+        ctx.CloseScope();
+        ctx.WriteLine(");");
+        ctx.WriteLine("_threads[_t].Start();");
+        ctx.CloseScope(); // thread spawn loop
+        ctx.WriteLine(
+            "foreach (var _th in _threads) _th.Join();");
+        ctx.CloseScope(); // group loop
     }
 
     /// <summary>

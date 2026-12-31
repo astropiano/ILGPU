@@ -121,40 +121,48 @@ partial class Intrinsics
 
     /// <summary>
     /// Handles <c>System.Runtime.CompilerServices.Unsafe.SkipInit&lt;T&gt;(
-    /// ref T value)</c> as a no-op. The BCL body allocates a
-    /// <c>PlatformNotSupportedException</c> on a guard path which the
-    /// frontend rejects — the call then survives as a dangling reference.
+    /// ref T value)</c>. SkipInit only suppresses definite-assignment
+    /// checks — a no-op in device code. Without this handler the frontend
+    /// emits an un-lowered <c>MethodCall</c> to a method without a
+    /// loadable body → undefined method reference in generated kernels.
     /// </summary>
     private static Value? Unsafe_SkipInit(ref InvocationContext context) =>
         context.Builder.UndefinedValue;
 
     /// <summary>
-    /// Handles <c>System.Runtime.CompilerServices.Unsafe.AsRef&lt;T&gt;(
-    /// in T source)</c> — an identity pointer cast dropping the read-only
-    /// qualifier. The BCL body contains unsupported exception IL.
-    /// </summary>
-    private static Value? Unsafe_AsRef(ref InvocationContext context) =>
-        context[0];
-
-    /// <summary>
     /// Handles <c>System.Runtime.CompilerServices.Unsafe.BitCast&lt;TFrom,
-    /// TTo&gt;(TFrom source)</c> — a same-size reinterpret. Lowered to a
-    /// local spill + pointer punned reload; the BCL body inspects
-    /// <see cref="Type"/> metadata which the frontend rejects.
+    /// TTo&gt;(TFrom source)</c> — a bitwise reinterpret between
+    /// same-sized unmanaged value types (e.g. <c>Vector128&lt;float&gt;
+    /// → Vector4</c>). The IR has no struct-to-struct bitcast op, so the
+    /// value round-trips through a temporary stack slot: store, pointer
+    /// reinterpret, load.
     /// </summary>
     private static Value? Unsafe_BitCast(ref InvocationContext context)
     {
-        var builder = context.Builder;
         var location = context.Location;
+        var builder = context.Builder;
         var source = context[0];
         var targetType = context.ModuleBuilder.CreateType(
-            context.Method.GetReturnType());
-        if (source.Type.Equals(targetType))
+            context.Method.GetReturnType()).AsNotNull();
+
+        if (source.Type == targetType)
             return source;
 
-        var slot = builder.CreateAlloca(location, source.Type);
+        var slot = builder.CreateAlloca(location, source.Type).AsNotNull();
         builder.CreateStore(location, slot, source);
-        var punned = builder.CreatePointerCast(location, slot, targetType);
-        return builder.CreateLoad(location, punned);
+        var ptr = builder.CreatePointerCast(location, slot, targetType);
+        return builder.CreateLoad(location, ptr);
     }
+
+    /// <summary>
+    /// Handles <c>System.ThrowHelper.ThrowNotSupportedException(
+    /// ExceptionResource)</c>. The guard is unreachable in device code —
+    /// the <c>IsSupported</c> check guarding it remaps to
+    /// <see cref="PlatformSupport.Vector"/> (constant true) — so the call
+    /// lowers to a no-op. The frontend has no <c>throw</c> representation,
+    /// and the internal BCL method has no loadable body.
+    /// </summary>
+    private static Value? ThrowHelper_ThrowNotSupportedException(
+        ref InvocationContext context) =>
+        context.Builder.UndefinedValue;
 }

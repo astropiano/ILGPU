@@ -750,6 +750,7 @@ sealed class CompiledKernelGenerator : DisposeBase
         // before calling KernelEntryPoint. The backend surfaces the
         // post-backend-transform struct name via EntryPointIndexTypeName.
         ctx.KernelIndexTypeName = _compiled.EntryPointIndexTypeName;
+        ctx.CooperativeLaunch = _compiled.CooperativeLaunch;
 
         _launcherEmitter.EmitLaunchBody(ctx, parameters);
 

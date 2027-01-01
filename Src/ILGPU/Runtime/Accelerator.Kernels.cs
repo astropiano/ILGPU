@@ -51,10 +51,24 @@ partial class Accelerator
             b.RequiredCapabilities.SpecificityOrdinal.CompareTo(
                 a.RequiredCapabilities.SpecificityOrdinal));
 
-        // Load in sorted order
+        // Load in sorted order. A single kernel that fails to load (e.g.
+        // a signature exceeding a backend limit like Metal's 31 buffers)
+        // must not take the whole accelerator down — skip it; any later
+        // launch of that kernel reports its own error.
         _kernels = InlineList<Kernel>.Create(compatible.Count);
         foreach (var compiledKernel in compatible)
-            LoadCompiledKernel(compiledKernel);
+        {
+            try
+            {
+                LoadCompiledKernel(compiledKernel);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(
+                    $"Kernel '{compiledKernel.KernelName}' skipped: " +
+                    $"{ex.GetType().Name}: {ex.Message}");
+            }
+        }
     }
 
     /// <summary>

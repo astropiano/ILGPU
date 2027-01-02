@@ -84,6 +84,24 @@ sealed class CPUExpressionEmitter(
         analysis.IsScalar(operand) || !context.NeedsVariable(operand)
             ? _sharedEmitter.EmitExpression(operand)
             : context.GetValueName(operand);
+
+    /// <summary>
+    /// Like <see cref="ResolveOperand"/>, but wraps compound expression text
+    /// in parentheses. Raw inline text can rebind against the surrounding
+    /// operator's precedence (compare-feeding-bitwise-and misparses as
+    /// "(compare) &amp; int"), so expression-typed values are made atomic
+    /// before splicing.
+    /// </summary>
+    private string ResolveOperandAtom(Value operand)
+    {
+        var text = ResolveOperand(operand);
+        return operand is BinaryArithmeticValue or UnaryArithmeticValue
+            or TernaryArithmeticValue or CompareValue or Predicate
+            or ConvertValue or IntAsFloatCast or FloatAsIntCast
+            or PointerCast
+            ? $"({text})"
+            : text;
+    }
     /// <summary>
     /// The name of the active mask variable managed by the method emitter.
     /// </summary>
@@ -324,8 +342,8 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitBinaryOp(BinaryArithmeticValue binary)
     {
-        var left = ResolveOperand(binary.Left);
-        var right = ResolveOperand(binary.Right);
+        var left = ResolveOperandAtom(binary.Left);
+        var right = ResolveOperandAtom(binary.Right);
         var result = context.GetValueName(binary);
 
         bool lScalar = analysis.IsScalar(binary.Left);
@@ -507,7 +525,7 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitUnaryOp(UnaryArithmeticValue unary)
     {
-        var operand = ResolveOperand(unary.Value);
+        var operand = ResolveOperandAtom(unary.Value);
         var result = context.GetValueName(unary);
 
         if (analysis.IsScalar(unary.Value))
@@ -635,8 +653,8 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitCompare(CompareValue compare)
     {
-        var left = ResolveOperand(compare.Left);
-        var right = ResolveOperand(compare.Right);
+        var left = ResolveOperandAtom(compare.Left);
+        var right = ResolveOperandAtom(compare.Right);
         var result = context.GetValueName(compare);
 
         bool lScalar = analysis.IsScalar(compare.Left);
@@ -810,7 +828,7 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitFloatAsIntCast(FloatAsIntCast cast)
     {
-        var operand = ResolveOperand(cast.Source);
+        var operand = ResolveOperandAtom(cast.Source);
         var result = context.GetValueName(cast);
         var srcBvt = cast.Source.BasicValueType;
         var scalarHelper = srcBvt switch
@@ -853,7 +871,7 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitIntAsFloatCast(IntAsFloatCast cast)
     {
-        var operand = ResolveOperand(cast.Source);
+        var operand = ResolveOperandAtom(cast.Source);
         var result = context.GetValueName(cast);
         var tgtBvt = cast.BasicValueType;
         var scalarHelper = tgtBvt switch
@@ -891,7 +909,7 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitConvert(ConvertValue convert)
     {
-        var operand = ResolveOperand(convert.Value);
+        var operand = ResolveOperandAtom(convert.Value);
         var result = context.GetValueName(convert);
         var config = (CPULanguageConfiguration)context.LanguageConfig;
         var targetType = config.GetPrimitiveTypeName(convert.TargetType);
@@ -960,9 +978,9 @@ sealed class CPUExpressionEmitter(
     /// </summary>
     public void EmitPredicate(Predicate predicate)
     {
-        var condition = ResolveOperand(predicate.Condition);
-        var trueVal = ResolveOperand(predicate.TrueValue);
-        var falseVal = ResolveOperand(predicate.FalseValue);
+        var condition = ResolveOperandAtom(predicate.Condition);
+        var trueVal = ResolveOperandAtom(predicate.TrueValue);
+        var falseVal = ResolveOperandAtom(predicate.FalseValue);
         var result = context.GetValueName(predicate);
 
         // Use the value's unique ID for temporary variable names to avoid

@@ -156,6 +156,23 @@ sealed class CudaIntrinsicEmitter : IntrinsicEmitter
 
     #endregion
 
+    #region External Calls
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// CUDA provides <c>__dp4a</c> as a device builtin — emit it directly
+    /// instead of the portable byte-lane expansion.
+    /// </remarks>
+    public override string EmitExternalCall(string name, string[] arguments) =>
+        name switch
+        {
+            "__dp4a" when arguments.Length == 3 =>
+                $"__dp4a({arguments[0]}, {arguments[1]}, {arguments[2]})",
+            _ => base.EmitExternalCall(name, arguments),
+        };
+
+    #endregion
+
     #region Atomic Operations
 
     /// <inheritdoc/>

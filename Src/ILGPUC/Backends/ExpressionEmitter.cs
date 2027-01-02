@@ -1250,10 +1250,24 @@ sealed class ExpressionEmitter(GenerationContext context, TypeEmitter typeEmitte
     private Emitted EmitMethodCall(MethodCall call)
     {
         var funcName = context.GetValueName(call.Target);
+        var arguments = call.Arguments;
+
+        // External calls resolve to toolchain builtins — the intrinsic
+        // emitter picks the target-specific spelling (or a portable
+        // expansion when the target has no such builtin).
+        if (call.Target.IsExternal)
+        {
+            var argumentTexts = new string[arguments.Length];
+            for (int i = 0; i < arguments.Length; i++)
+                argumentTexts[i] = Emit(arguments[i]).Text;
+            return new Emitted(
+                IntrinsicEmitter.EmitExternalCall(funcName, argumentTexts),
+                Prec.Postfix);
+        }
+
         var sb = new StringBuilder();
         sb.Append(funcName);
         sb.Append('(');
-        var arguments = call.Arguments;
         for (int i = 0; i < arguments.Length; i++)
         {
             if (i > 0)

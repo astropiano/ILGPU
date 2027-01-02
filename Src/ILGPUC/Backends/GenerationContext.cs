@@ -147,8 +147,15 @@ sealed partial class GenerationContext(
     /// <summary>
     /// Generates a name for a value based on its type.
     /// </summary>
+    /// <remarks>
+    /// External methods keep their raw target-side name — they resolve to
+    /// builtins supplied by the toolchain (e.g. CUDA's <c>__dp4a</c>), not
+    /// to generated functions.
+    /// </remarks>
     public static string GetMethodName(Method method) =>
-        GetIdentifier($"method_{method.Name}_{method.Id}");
+        method.IsExternal
+            ? GetIdentifier(method.Name)
+            : GetIdentifier($"method_{method.Name}_{method.Id}");
 
     /// <summary>
     /// Generates a class name from a method (without the "method_" prefix).

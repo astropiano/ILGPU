@@ -46,6 +46,9 @@ sealed class MethodEmitter(
             if (method == context.Module.EntryPoint)
                 continue; // Entry point declaration is different
 
+            if (method.IsExternal)
+                continue; // Externals resolve to toolchain builtins
+
             // Prepend the device-function attribute (CUDA/HIP __device__)
             // so the forward declaration matches the definition. nvcc
             // rejects mismatched function attributes between decl and def.
@@ -66,6 +69,9 @@ sealed class MethodEmitter(
     {
         foreach (var method in context.Module.MethodsInReversePostOrder)
         {
+            if (method.IsExternal)
+                continue; // Externals resolve to toolchain builtins
+
             EmitMethod(method);
             context.WriteLine();
         }

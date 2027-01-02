@@ -871,7 +871,14 @@ partial class ModuleBuilder : IGenerationObject
     /// <returns>The method declaration created.</returns>
     public MethodDeclaration CreateMethodDeclaration(MethodBase methodBase)
     {
-        var handle = MethodHandle.Create(methodBase.Name);
+        // External methods carry their target-side name in the attribute —
+        // use it as the IR name so backends emit the raw builtin symbol.
+        var handle = MethodHandle.Create(
+            methodBase is MethodInfo methodInfo &&
+            methodInfo.GetCustomAttribute<ILGPU.CodeGeneration.ExternalAttribute>()
+                is { } external
+                ? external.GetName(methodInfo)
+                : methodBase.Name);
         var flags = Method.ResolveMethodFlags(methodBase);
         var returnType = CreateType(methodBase.GetReturnType());
 

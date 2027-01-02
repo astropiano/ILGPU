@@ -167,6 +167,33 @@ abstract class IntrinsicEmitter
 
     #endregion
 
+    #region External Calls
+
+    /// <summary>
+    /// Emits a call to an external (toolchain-provided) function.
+    /// </summary>
+    /// <param name="name">The external function name.</param>
+    /// <param name="arguments">The emitted argument expressions.</param>
+    /// <remarks>
+    /// The default emits the name verbatim — backends override for
+    /// externals they provide natively, while known externals get a
+    /// portable expansion (e.g. <c>__dp4a</c> on targets without it).
+    /// </remarks>
+    public virtual string EmitExternalCall(string name, string[] arguments) =>
+        name switch
+        {
+            // dp4a.s32.s32: four signed 8-bit multiplies accumulated in
+            // 32 bits. The shifts sign-extend each byte lane.
+            "__dp4a" when arguments.Length == 3 =>
+                $"((({arguments[0]}) << 24) >> 24) * ((({arguments[1]}) << 24) >> 24)" +
+                $" + ((({arguments[0]}) << 16) >> 24) * ((({arguments[1]}) << 16) >> 24)" +
+                $" + ((({arguments[0]}) << 8) >> 24) * ((({arguments[1]}) << 8) >> 24)" +
+                $" + (({arguments[0]}) >> 24) * (({arguments[1]}) >> 24) + ({arguments[2]})",
+            _ => $"{name}({string.Join(", ", arguments)})",
+        };
+
+    #endregion
+
     #region Atomic Operations
 
     /// <summary>
